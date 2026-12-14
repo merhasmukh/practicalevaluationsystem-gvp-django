@@ -1,0 +1,490 @@
+{% extends "base.html" %}
+{% block title %}Faculty Workspace | TPEMS{% endblock %}
+{% block content %}
+<h1 class="page-title">Faculty workspace</h1>
+
+{% if not subjects %}
+  <div class="alert alert-info">No subjects have been assigned to you yet. Contact the administrator to assign subjects.</div>
+{% else %}
+  <p class="caption">
+    Teaching {{ subjects|length }} subject(s):
+    {% for s in subjects %}{{ s.code }} · {{ s.name }}{% if not forloop.last %}, {% endif %}{% endfor %}
+  </p>
+
+  <div class="metrics-grid">
+    <div class="metric-card"><small>Assigned subjects</small><div class="metric-val">{{ subjects|length }}</div></div>
+    <div class="metric-card"><small>Practicals</small><div class="metric-val">{{ prac_count }}</div></div>
+    <div class="metric-card"><small>Submissions to evaluate</small><div class="metric-val">{{ sub_count }}</div></div>
+    <div class="metric-card"><small>Pending evaluation</small><div class="metric-val">{{ pending_eval_count }}</div></div>
+  </div>
+
+  <div class="pill-tabs">
+    <a href="?tab=create" class="pill-tab {% if tab == 'create' %}active{% endif %}">Create / manage practicals</a>
+    <a href="?tab=assign" class="pill-tab {% if tab == 'assign' %}active{% endif %}">Assign to students</a>
+    <a href="?tab=evaluate" class="pill-tab {% if tab == 'evaluate' %}active{% endif %}">Evaluate</a>
+    <a href="?tab=pdf" class="pill-tab {% if tab == 'pdf' %}active{% endif %}">📄 PDF Header Settings</a>
+    <a href="?tab=reports" class="pill-tab {% if tab == 'reports' %}active{% endif %}">📈 Student Progress &amp; Reports</a>
+  </div>
+
+  {% if tab == "create" %}
+    <details class="card">
+      <summary>📥 Bulk import practicals (Excel)</summary>
+      <p class="caption">Upload an Excel file to create multiple practicals across your assigned subjects.</p>
+      <div style="margin-bottom:0.75rem;">
+        <a href="{% url 'academics:download_practical_template' %}" class="btn btn-secondary btn-sm">Download practical import template</a>
+      </div>
+      <form method="post" action="{% url 'academics:faculty_bulk_import_practicals' %}" enctype="multipart/form-data">
+        {% csrf_token %}
+        <div class="form-group">
+          <label>Choose Excel file (.xlsx / .xls)</label>
+          <input type="file" name="excel_file" accept=".xlsx,.xls" required />
+        </div>
+        <button type="submit" class="btn btn-primary">Import practicals</button>
+      </form>
+    </details>
+
+    <div class="card">
+      <h2 class="section-title">Create a new practical</h2>
+      <form method="post" action="{% url 'academics:faculty_create_practical' %}">
+        {% csrf_token %}
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="create_subj">Subject *</label>
+            <select id="create_subj" name="subject_id" required>
+              {% for s in subjects %}
+                <option value="{{ s.id }}">{{ s.code }} · {{ s.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="create_diff">Difficulty</label>
+            <select id="create_diff" name="difficulty">
+              <option value="Easy">Easy</option>
+              <option value="Medium" selected>Medium</option>
+              <option value="Hard">Hard</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="create_due">Submission due date *</label>
+            <input id="create_due" type="date" name="submission_date" required />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="create_title">Practical title *</label>
+          <input id="create_title" type="text" name="title" required />
+        </div>
+        <div class="form-group">
+          <label for="create_desc">Description</label>
+          <textarea id="create_desc" name="description"></textarea>
+        </div>
+        <div class="form-group">
+          <label for="create_out">Learning outcome</label>
+          <textarea id="create_out" name="learning_outcome"></textarea>
+        </div>
+        <details style="margin-bottom:1rem; border:1px solid var(--border); border-radius:10px; padding:0.75rem;">
+          <summary style="font-weight:600; cursor:pointer;">🗒️ PDF display fields (optional)</summary>
+          <div class="form-grid" style="margin-top:0.75rem;">
+            <div class="form-group"><label>Unit name</label><input type="text" name="unit_name" placeholder="e.g. Unit-1 & Unit-2" /></div>
+            <div class="form-group"><label>Practical code</label><input type="text" name="practical_code" placeholder="e.g. U1-P1" /></div>
+            <div class="form-group"><label>Assigned date (for PDF)</label><input type="date" name="assigned_date" /></div>
+          </div>
+        </details>
+        <button type="submit" class="btn btn-primary">Create practical</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2 class="section-title">Manage / edit existing practicals</h2>
+      <form method="get" class="form-grid" style="margin-bottom:1rem;">
+        <input type="hidden" name="tab" value="create" />
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="manage_subj_sel">Select subject</label>
+          <select id="manage_subj_sel" name="manage_subject_id" onchange="this.form.submit()">
+            {% for s in subjects %}
+              <option value="{{ s.id }}" {% if manage_subject.id == s.id %}selected{% endif %}>{{ s.code }} · {{ s.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if subject_practicals %}
+          <div class="form-group" style="margin-bottom:0;">
+            <label for="manage_prac_sel">Select practical</label>
+            <select id="manage_prac_sel" name="practical_id" onchange="this.form.submit()">
+              {% for p in subject_practicals %}
+                <option value="{{ p.id }}" {% if selected_practical.id == p.id %}selected{% endif %}>
+                  P{{ p.practical_number }} · {{ p.title }} ({% if p.submission_date %}Due: {{ p.submission_date|date:"d M Y" }}{% else %}No due date{% endif %})
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+        {% endif %}
+      </form>
+
+      {% if selected_practical %}
+        <form method="post" action="{% url 'academics:faculty_update_practical' selected_practical.id %}">
+          {% csrf_token %}
+          <div class="form-grid">
+            <div class="form-group">
+              <label>Practical number</label>
+              <input type="number" name="practical_number" min="1" value="{{ selected_practical.practical_number }}" required />
+            </div>
+            <div class="form-group">
+              <label>Difficulty</label>
+              <select name="difficulty">
+                <option value="Easy" {% if selected_practical.difficulty == "Easy" %}selected{% endif %}>Easy</option>
+                <option value="Medium" {% if selected_practical.difficulty == "Medium" %}selected{% endif %}>Medium</option>
+                <option value="Hard" {% if selected_practical.difficulty == "Hard" %}selected{% endif %}>Hard</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Max marks</label>
+              <input type="number" name="max_marks" min="1" max="1000" value="{{ selected_practical.max_marks }}" required />
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Title *</label>
+            <input type="text" name="title" value="{{ selected_practical.title }}" required />
+          </div>
+          <div class="form-group">
+            <label>Description</label>
+            <textarea name="description">{{ selected_practical.description }}</textarea>
+          </div>
+          <div class="form-group">
+            <label>Learning outcome</label>
+            <textarea name="learning_outcome">{{ selected_practical.learning_outcome }}</textarea>
+          </div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>Submission due date *</label>
+              <input type="date" name="submission_date" value="{% if selected_practical.submission_date %}{{ selected_practical.submission_date|date:'Y-m-d' }}{% endif %}" required />
+              <small class="caption">Updating the due date also updates deadlines for assigned students.</small>
+            </div>
+            <div class="form-group">
+              <label>Default submission window (days)</label>
+              <input type="number" name="submission_days" min="1" max="365" value="{{ selected_practical.submission_days }}" required />
+            </div>
+          </div>
+          <details style="margin-bottom:1rem; border:1px solid var(--border); border-radius:10px; padding:0.75rem;">
+            <summary style="font-weight:600; cursor:pointer;">🗒️ PDF display fields (optional)</summary>
+            <div class="form-grid" style="margin-top:0.75rem;">
+              <div class="form-group"><label>Unit name</label><input type="text" name="unit_name" value="{{ selected_practical.unit_name|default:'' }}" /></div>
+              <div class="form-group"><label>Practical code</label><input type="text" name="practical_code" value="{{ selected_practical.practical_code|default:'' }}" /></div>
+              <div class="form-group"><label>Assigned date (for PDF)</label><input type="date" name="assigned_date" value="{% if selected_practical.assigned_date %}{{ selected_practical.assigned_date|date:'Y-m-d' }}{% endif %}" /></div>
+            </div>
+          </details>
+          <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.75rem;">
+            <button type="submit" class="btn btn-primary">Save practical changes</button>
+          </div>
+        </form>
+        <form method="post" action="{% url 'academics:faculty_delete_practical' selected_practical.id %}" style="margin-top:0.75rem;" onsubmit="return confirm('Delete this practical? Practicals with student submissions cannot be deleted.');">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-danger btn-sm">Delete this practical</button>
+        </form>
+      {% else %}
+        <div class="alert alert-info">No practicals exist yet for {{ manage_subject.code }} · {{ manage_subject.name }}.</div>
+      {% endif %}
+    </div>
+
+  {% elif tab == "assign" %}
+    <div class="card">
+      <h2 class="section-title">Assign practical to students</h2>
+      <form method="get" class="form-grid">
+        <input type="hidden" name="tab" value="assign" />
+        <div class="form-group">
+          <label>1. Select Subject</label>
+          <select name="subject_id" onchange="this.form.submit()">
+            {% for s in subjects %}
+              <option value="{{ s.id }}" {% if chosen_subject.id == s.id %}selected{% endif %}>{{ s.code }} · {{ s.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if practicals %}
+          <div class="form-group">
+            <label>2. Select Practical</label>
+            <select name="practical_id" onchange="this.form.submit()">
+              {% for p in practicals %}
+                <option value="{{ p.id }}" {% if selected_practical.id == p.id %}selected{% endif %}>
+                  P{{ p.practical_number }} · {{ p.title }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+        {% endif %}
+      </form>
+
+      {% if not practicals %}
+        <div class="alert alert-info">No practicals created for {{ chosen_subject.code }} yet.</div>
+      {% elif not cohort_students %}
+        <div class="alert alert-info">No students found enrolled in {{ prog_code }} - Semester {{ sem_val }}.</div>
+      {% else %}
+        <p class="caption">Target Cohort: <strong>{{ prog_code }}</strong> · <strong>Semester {{ sem_val }}</strong></p>
+        <div class="metrics-grid">
+          <div class="metric-card"><small>Total in Cohort</small><div class="metric-val">{{ cohort_students|length }}</div></div>
+          <div class="metric-card"><small>Eligible to Assign</small><div class="metric-val">{{ unassigned|length }}</div></div>
+          <div class="metric-card"><small>Already Assigned</small><div class="metric-val">{{ already_assigned|length }}</div></div>
+        </div>
+
+        {% if not unassigned %}
+          <div class="alert alert-success">This practical is already assigned to all {{ cohort_students|length }} student(s) in {{ prog_code }} Sem {{ sem_val }}.</div>
+        {% else %}
+          <form method="post" action="{% url 'academics:faculty_assign_practical' %}" style="margin-bottom:1rem;">
+            {% csrf_token %}
+            <input type="hidden" name="practical_id" value="{{ selected_practical.id }}" />
+            <input type="hidden" name="mode" value="all" />
+            {% for s in unassigned %}
+              <input type="hidden" name="all_eligible_ids" value="{{ s.id }}" />
+            {% endfor %}
+            <button type="submit" class="btn btn-primary">Assign to all {{ unassigned|length }} eligible student(s) in one click</button>
+          </form>
+
+          <details style="border:1px solid var(--border); border-radius:10px; padding:0.75rem;">
+            <summary style="font-weight:600; cursor:pointer;">Select specific students from list</summary>
+            <form method="post" action="{% url 'academics:faculty_assign_practical' %}" style="margin-top:0.75rem;">
+              {% csrf_token %}
+              <input type="hidden" name="practical_id" value="{{ selected_practical.id }}" />
+              <input type="hidden" name="mode" value="selected" />
+              <div class="form-group">
+                <label>Students (hold Ctrl/Cmd for multiple)</label>
+                <select name="student_ids" multiple size="8">
+                  {% for s in unassigned %}
+                    <option value="{{ s.id }}">{{ s.enrollment_no }} · {{ s.user.full_name }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <button type="submit" class="btn btn-secondary">Assign to selected students</button>
+            </form>
+          </details>
+        {% endif %}
+
+        {% if already_assigned %}
+          <h3 style="margin-top:1.25rem;">Already assigned students ({{ already_assigned|length }})</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Enrollment</th><th>Name</th><th>Status</th></tr></thead>
+              <tbody>
+                {% for a in already_assigned %}
+                  <tr><td>{{ a.student.enrollment_no }}</td><td>{{ a.student.user.full_name }}</td><td>{{ a.status }}</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% endif %}
+      {% endif %}
+    </div>
+
+  {% elif tab == "evaluate" %}
+    <div class="card">
+      <h2 class="section-title">Evaluate Submissions</h2>
+      <form method="get" class="form-grid">
+        <input type="hidden" name="tab" value="evaluate" />
+        <div class="form-group">
+          <label>Filter by subject</label>
+          <select name="subject_id" onchange="this.form.submit()">
+            <option value="">All subjects</option>
+            {% for s in subjects %}
+              <option value="{{ s.id }}" {% if subj_filter == s.id %}selected{% endif %}>{{ s.code }} · {{ s.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if submissions %}
+          <div class="form-group">
+            <label>Submission to evaluate</label>
+            <select name="submission_id" onchange="this.form.submit()">
+              {% for sub in submissions %}
+                <option value="{{ sub.id }}" {% if selected_submission.id == sub.id %}selected{% endif %}>
+                  {{ sub.assignment.practical.subject.code }} · P{{ sub.assignment.practical.practical_number }} · {{ sub.assignment.student.enrollment_no }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+        {% endif %}
+      </form>
+
+      {% if not selected_submission %}
+        <div class="alert alert-info">No submissions pending evaluation for the selected filter.</div>
+      {% else %}
+        {% with prac=selected_submission.assignment.practical stu=selected_submission.assignment.student asgn=selected_submission.assignment %}
+        <hr style="border:none; border-top:1px solid #ede2d1; margin:1rem 0;" />
+        <h3>P{{ prac.practical_number }}: {{ prac.title }}</h3>
+        <p class="caption">
+          <strong>Student:</strong> {{ stu.user.full_name }} ({{ stu.enrollment_no }}) ·
+          <strong>Deadline:</strong> {{ asgn.deadline|date:"d M Y, h:i A" }}
+        </p>
+        {% if prac.description %}
+          <div class="alert alert-info" style="white-space:pre-line;"><strong>Description:</strong><br/>{{ prac.description }}</div>
+        {% endif %}
+
+        <div style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:center; margin-bottom:1rem;">
+          <a href="{{ selected_submission.github_url }}" target="_blank" rel="noopener" class="btn btn-secondary">
+            📂 Open Submitted GitHub Link
+          </a>
+          <button type="button" class="btn btn-primary"
+                  hx-post="{% url 'evaluations:faculty_ai_analyze' selected_submission.id %}"
+                  hx-target="#ai-analysis-box"
+                  hx-indicator="#ai-spinner">
+            🤖 Analyze Code with AI
+          </button>
+          <span id="ai-spinner" class="htmx-indicator caption" style="margin:0;">Analyzing repository with Sarvam AI...</span>
+        </div>
+
+        {% if selected_submission.is_late %}
+          <div class="alert alert-warning">
+            ⏰ <strong>Late submission</strong> — this practical was submitted after the deadline. Grade <strong>A</strong> is not available.
+          </div>
+        {% endif %}
+
+        <div id="ai-analysis-box"></div>
+
+        <form method="post" action="{% url 'evaluations:faculty_grade' selected_submission.id %}">
+          {% csrf_token %}
+          <div class="form-group" style="max-width:220px;">
+            <label for="eval_grade">Grade</label>
+            <select id="eval_grade" name="grade">
+              {% for g in available_grades %}
+                <option value="{{ g }}">{{ g }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="eval_remarks_input">Remarks</label>
+            <textarea id="eval_remarks_input" name="remarks">{% if selected_submission.evaluation %}{{ selected_submission.evaluation.remarks }}{% endif %}</textarea>
+          </div>
+          <div class="form-group">
+            <label for="eval_suggestions_input">Suggestions</label>
+            <textarea id="eval_suggestions_input" name="suggestions">{% if selected_submission.evaluation %}{{ selected_submission.evaluation.suggestions }}{% endif %}</textarea>
+          </div>
+          <button type="submit" class="btn btn-primary">Publish evaluation</button>
+        </form>
+        {% endwith %}
+      {% endif %}
+    </div>
+
+  {% elif tab == "pdf" %}
+    <div class="card">
+      <h2 class="section-title">PDF header configuration</h2>
+      <form method="get" style="max-width:420px; margin-bottom:1rem;">
+        <input type="hidden" name="tab" value="pdf" />
+        <label>Subject</label>
+        <select name="subject_id" onchange="this.form.submit()">
+          {% for s in subjects %}
+            <option value="{{ s.id }}" {% if selected_subj.id == s.id %}selected{% endif %}>{{ s.code }} · {{ s.name }}</option>
+          {% endfor %}
+        </select>
+      </form>
+
+      <form method="post" action="{% url 'evaluations:faculty_pdf_header' selected_subj.id %}">
+        {% csrf_token %}
+        <div class="form-grid">
+          <div class="form-group"><label>Institution name</label><input type="text" name="institution_name" value="{{ header_cfg.institution_name }}" /></div>
+          <div class="form-group"><label>Department name</label><input type="text" name="department_name" value="{{ header_cfg.department_name }}" /></div>
+          <div class="form-group"><label>Course / programme name</label><input type="text" name="course_name" value="{{ header_cfg.course_name }}" /></div>
+          <div class="form-group"><label>Academic year</label><input type="text" name="academic_year" value="{{ header_cfg.academic_year }}" /></div>
+          <div class="form-group"><label>Subject teacher</label><input type="text" name="subject_teacher" value="{{ header_cfg.subject_teacher }}" /></div>
+        </div>
+        <div class="form-group"><label>Subject display title</label><textarea name="subject_title">{{ header_cfg.subject_title }}</textarea></div>
+        <button type="submit" class="btn btn-primary">💾 Save header configuration</button>
+      </form>
+
+      <hr style="border:none; border-top:1px solid #ede2d1; margin:1.25rem 0;" />
+      <h3>Faculty digital signature (Optional)</h3>
+      {% if header_cfg.signature_image %}
+        <div style="margin-bottom:0.75rem;">
+          <img src="{{ header_cfg.signature_image.url }}" alt="Signature" style="max-width:180px; border:1px solid var(--border); padding:4px; background:#fff;" />
+          <form method="post" action="{% url 'evaluations:faculty_signature' selected_subj.id %}" style="margin-top:0.5rem;">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="remove" />
+            <button type="submit" class="btn btn-danger btn-sm">🗑️ Remove signature</button>
+          </form>
+        </div>
+      {% endif %}
+      <form method="post" action="{% url 'evaluations:faculty_signature' selected_subj.id %}" enctype="multipart/form-data">
+        {% csrf_token %}
+        <div class="form-group">
+          <label>Upload new signature image (PNG / JPG)</label>
+          <input type="file" name="signature_image" accept=".png,.jpg,.jpeg,.webp" required />
+        </div>
+        <button type="submit" class="btn btn-secondary">💾 Save signature</button>
+      </form>
+
+      <hr style="border:none; border-top:1px solid #ede2d1; margin:1.25rem 0;" />
+      {% if has_practicals %}
+        <a href="{% url 'reports:master_pdf' selected_subj.id %}" class="btn btn-primary">📄 Download Master Practical List (Blank)</a>
+      {% else %}
+        <div class="alert alert-info">Create practicals first before downloading the blank master PDF.</div>
+      {% endif %}
+    </div>
+
+  {% elif tab == "reports" %}
+    <div class="card">
+      <h2 class="section-title">Student progress &amp; reports</h2>
+      <form method="get" style="max-width:420px; margin-bottom:1rem;">
+        <input type="hidden" name="tab" value="reports" />
+        <label>Select subject</label>
+        <select name="subject_id" onchange="this.form.submit()">
+          {% for s in subjects %}
+            <option value="{{ s.id }}" {% if rpt_subj.id == s.id %}selected{% endif %}>{{ s.code }} · {{ s.name }}</option>
+          {% endfor %}
+        </select>
+      </form>
+
+      {% if not progress_rows %}
+        <div class="alert alert-info">No students have been assigned practicals in this subject yet.</div>
+      {% else %}
+        <div class="metrics-grid">
+          <div class="metric-card"><small>Students</small><div class="metric-val">{{ total_students }}</div></div>
+          <div class="metric-card"><small>Total practicals</small><div class="metric-val">{{ total_prac }}</div></div>
+          <div class="metric-card"><small>Fully submitted</small><div class="metric-val">{{ fully_submitted }}</div></div>
+          <div class="metric-card"><small>Fully graded</small><div class="metric-val">{{ fully_graded }}</div></div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Enrollment</th><th>Student</th><th>Progress</th><th>Submitted / Graded</th><th>PDF</th></tr></thead>
+            <tbody>
+              {% for r in progress_rows %}
+                <tr>
+                  <td><strong>{{ r.enrollment_no }}</strong></td>
+                  <td>{{ r.full_name }}</td>
+                  <td style="min-width:160px;">
+                    <div class="progress-track"><div class="progress-fill" style="width: {{ r.completion_pct }}%;"></div></div>
+                    <small>{{ r.completion_pct }}%</small>
+                  </td>
+                  <td>{{ r.submitted }}/{{ r.total }} · Graded: {{ r.graded }}/{{ r.total }}</td>
+                  <td><a href="{% url 'reports:student_pdf' rpt_subj.id r.student_id %}" class="btn btn-secondary btn-sm">📥 PDF</a></td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Inspect individual student progress</h3>
+        <form method="get" style="max-width:420px; margin-bottom:1rem;">
+          <input type="hidden" name="tab" value="reports" />
+          <input type="hidden" name="subject_id" value="{{ rpt_subj.id }}" />
+          <select name="student_id" onchange="this.form.submit()">
+            {% for r in progress_rows %}
+              <option value="{{ r.student_id }}" {% if drill_sid == r.student_id %}selected{% endif %}>{{ r.enrollment_no }} · {{ r.full_name }}</option>
+            {% endfor %}
+          </select>
+        </form>
+
+        {% for a in drill_assignments %}
+          <div class="card" style="padding:0.75rem 1rem; margin-bottom:0.65rem;">
+            <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
+              <strong>{{ a.practical.practical_code|default:"P" }}{% if not a.practical.practical_code %}{{ a.practical.practical_number }}{% endif %} · {{ a.practical.title }}</strong>
+              <span>
+                {% if a.submission and a.submission.evaluation and a.submission.evaluation.published %}
+                  ✅ Grade: <strong>{{ a.submission.evaluation.grade }}</strong> · {{ a.submission.evaluation.remarks|truncatechars:60 }}
+                {% elif a.submission %}
+                  🟡 Submitted (Pending evaluation)
+                {% else %}
+                  🔵 Pending
+                {% endif %}
+              </span>
+            </div>
+          </div>
+        {% endfor %}
+      {% endif %}
+    </div>
+  {% endif %}
+{% endif %}
+{% endblock %}

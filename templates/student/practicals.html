@@ -1,0 +1,141 @@
+{% extends "base.html" %}
+{% block title %}My Practicals | TPEMS{% endblock %}
+{% block content %}
+<h1 class="page-title">My practicals</h1>
+
+{% if not subject_groups %}
+  <div class="alert alert-info">No practicals assigned yet. Check back later.</div>
+{% else %}
+  <div class="metrics-grid">
+    <div class="metric-card"><small>Total</small><div class="metric-val">{{ total }}</div></div>
+    <div class="metric-card"><small>Pending</small><div class="metric-val">{{ pending }}</div></div>
+    <div class="metric-card"><small>Submitted</small><div class="metric-val">{{ submitted }}</div></div>
+    <div class="metric-card"><small>Graded</small><div class="metric-val">{{ graded }}</div></div>
+  </div>
+
+  {% for group in subject_groups %}
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 style="margin:0;">📘 {{ group.subject.code }} — {{ group.subject.name }}</h2>
+          <div class="caption" style="margin:0.2rem 0 0;">
+            {% if group.subject.program %}{{ group.subject.program.code }} · {% endif %}
+            {% if group.subject.semester %}Sem {{ group.subject.semester }} · {% endif %}
+            {{ group.submitted }}/{{ group.total }} submitted · {{ group.graded }} graded · {{ group.pending }} pending
+          </div>
+        </div>
+        <a href="{% url 'reports:student_pdf' group.subject.id student.id %}" class="btn btn-secondary btn-sm">📥 Download PDF</a>
+      </div>
+      <div class="progress-track"><div class="progress-fill" style="width: {{ group.pct }}%;"></div></div>
+    </div>
+
+    {% for item in group.items %}
+      {% with p=item.practical a=item.assignment sub=item.submission ev=item.evaluation %}
+      <details class="card">
+        <summary>
+          <span>P{{ p.practical_number }} · {{ p.title }}</span>
+          <span class="badge {{ item.badge_class }}">{{ item.badge_label }}</span>
+        </summary>
+        <div class="caption">
+          📅 Deadline: <strong>{{ a.deadline|date:"d M Y, h:i A" }}</strong> · Difficulty: <strong>{{ p.difficulty }}</strong>
+        </div>
+        {% if p.description %}
+          <p style="white-space:pre-line;">{{ p.description }}</p>
+        {% endif %}
+        {% if p.learning_outcome %}
+          <div class="alert alert-info"><strong>Learning outcome:</strong> {{ p.learning_outcome }}</div>
+        {% endif %}
+        <hr style="border:none; border-top:1px solid #ede2d1; margin:1rem 0;" />
+
+        {% if sub %}
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.75rem; margin-bottom:0.75rem;">
+            <a href="{{ sub.github_url }}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">
+              {% if item.url_type == "file" %}📄 Open submitted file{% else %}📂 Open GitHub repository{% endif %}
+            </a>
+            {% if sub.branch and sub.branch != "main" %}
+              <span class="caption" style="margin:0;">Branch: <code>{{ sub.branch }}</code></span>
+            {% endif %}
+            {% if sub.is_late %}
+              <span class="badge badge-late">Submitted late</span>
+            {% endif %}
+          </div>
+          {% if sub.documentation %}
+            <p class="caption">📝 {{ sub.documentation }}</p>
+          {% endif %}
+
+          {% if item.is_published %}
+            <div class="alert alert-success">
+              <strong>Grade: {{ ev.grade }}</strong> · Marks: {{ ev.total_marks }} / {{ p.max_marks }}
+              {% if ev.remarks %}<div style="margin-top:0.35rem;"><em>Remarks:</em> {{ ev.remarks }}</div>{% endif %}
+              {% if ev.suggestions %}<div><em>Suggestions:</em> {{ ev.suggestions }}</div>{% endif %}
+            </div>
+          {% elif item.is_graded %}
+            <div class="alert alert-info">Evaluation in progress — not published yet.</div>
+          {% else %}
+            <div class="alert alert-info">Submitted — awaiting evaluation.</div>
+            {% if item.deadline_passed %}
+              <div class="alert alert-warning">
+                ⏰ <strong>Deadline has passed.</strong> Updating your submission or deleting and re-submitting will mark your submission as <strong>late</strong>.
+              </div>
+            {% endif %}
+
+            <details style="margin-top:0.75rem; border:1px solid var(--border); border-radius:10px; padding:0.75rem;">
+              <summary style="font-weight:600; cursor:pointer;">✏️ Edit Submission</summary>
+              <form method="post" action="{% url 'evaluations:student_submit' a.id %}" style="margin-top:0.75rem;">
+                {% csrf_token %}
+                <div class="form-group">
+                  <label>GitHub URL</label>
+                  <input type="url" name="github_url" value="{{ sub.github_url }}" required />
+                </div>
+                <div class="form-grid">
+                  <div class="form-group">
+                    <label>Branch</label>
+                    <input type="text" name="branch" value="{{ sub.branch|default:'main' }}" />
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label>Documentation / remarks</label>
+                  <textarea name="documentation">{{ sub.documentation }}</textarea>
+                </div>
+                <button type="submit" class="btn btn-primary">Save changes</button>
+              </form>
+            </details>
+
+            <details style="margin-top:0.65rem; border:1px solid #fecaca; border-radius:10px; padding:0.75rem; background:#fffafa;">
+              <summary style="font-weight:600; cursor:pointer; color:#991b1b;">🗑️ Delete Submission</summary>
+              <p class="caption" style="margin-top:0.5rem;">Deleting this submission will revert the practical to Pending/Overdue so you can submit again before grading.</p>
+              <form method="post" action="{% url 'evaluations:student_delete' a.id %}" onsubmit="return confirm('Are you sure you want to delete this submission?');">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-danger btn-sm">Confirm Delete Submission</button>
+              </form>
+            </details>
+          {% endif %}
+        {% else %}
+          {% if item.is_overdue %}
+            <div class="alert alert-warning">
+              ⏰ <strong>Deadline has passed.</strong> You can still submit, but it will be recorded as a <strong>late submission</strong>.
+            </div>
+          {% endif %}
+          <form method="post" action="{% url 'evaluations:student_submit' a.id %}">
+            {% csrf_token %}
+            <div class="form-group">
+              <label>GitHub URL</label>
+              <input type="url" name="github_url" placeholder="https://github.com/username/repo OR https://github.com/username/repo/blob/main/Solution.java" required />
+            </div>
+            <div class="form-group">
+              <label>Branch</label>
+              <input type="text" name="branch" value="main" />
+            </div>
+            <div class="form-group">
+              <label>Documentation / remarks</label>
+              <textarea name="documentation"></textarea>
+            </div>
+            <button type="submit" class="btn btn-primary">Submit</button>
+          </form>
+        {% endif %}
+      </details>
+      {% endwith %}
+    {% endfor %}
+  {% endfor %}
+{% endif %}
+{% endblock %}

@@ -1,0 +1,25 @@
+{% if error %}
+  <div class="alert alert-error">{{ error }}</div>
+{% else %}
+  <div class="alert alert-success">
+    <strong>🤖 AI Review Ready</strong> — Remarks and Suggestions have been populated into the form below.
+  </div>
+  {% if viva_questions %}
+    <div class="card" style="background:#fff;">
+      <h4 style="margin-top:0;">🎓 Suggested Viva Questions</h4>
+      <ol style="margin:0.25rem 0 0 1.2rem; padding:0;">
+        {% for q in viva_questions %}
+          <li style="margin-bottom:0.35rem;">{{ q }}</li>
+        {% endfor %}
+      </ol>
+    </div>
+  {% endif %}
+  <script>
+    (function() {
+      const rem = document.getElementById('eval_remarks_input');
+      const sug = document.getElementById('eval_suggestions_input');
+      if (rem) rem.value = "{{ remarks|escapejs }}";
+      if (sug) sug.value = "{{ suggestions|escapejs }}";
+    })();
+  </script>
+{% endif %}

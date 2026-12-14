@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}Student Dashboard | TPEMS{% endblock %}
+{% block content %}
+{% if missing_profile %}
+  <div class="alert alert-error">Your student profile is incomplete. Please contact the administrator.</div>
+{% else %}
+  <h1 class="page-title">Welcome, {{ user.full_name }}</h1>
+  <p class="caption">{{ student.enrollment_no }} · {{ student.program }} · Semester {{ student.semester }}</p>
+
+  <div class="metrics-grid">
+    <div class="metric-card"><small>Assigned practicals</small><div class="metric-val">{{ assignments|length }}</div></div>
+    <div class="metric-card"><small>Submitted</small><div class="metric-val">{{ submitted|length }}</div></div>
+    <div class="metric-card"><small>Pending</small><div class="metric-val">{{ pending|length }}</div></div>
+    <div class="metric-card"><small>Graded</small><div class="metric-val">{{ graded|length }}</div></div>
+  </div>
+
+  <h2 class="section-title">Assigned practicals</h2>
+  {% if assignments %}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Practical</th><th>Title</th><th>Subject</th><th>Submission date</th><th>Status</th></tr></thead>
+        <tbody>
+          {% for a in assignments %}
+            <tr>
+              <td>P{{ a.practical.practical_number }}</td>
+              <td>{{ a.practical.title }}</td>
+              <td>{{ a.practical.subject.code }}</td>
+              <td>{{ a.deadline|date:"d M Y" }}</td>
+              <td><span class="badge badge-{{ a.status|lower }}">{{ a.status }}</span></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="alert alert-info">No practicals have been assigned yet.</div>
+  {% endif %}
+
+  <div class="form-grid">
+    <div>
+      <h3 class="section-title">Submitted practicals</h3>
+      {% if submitted %}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Practical</th><th>Title</th><th>Subject</th><th>Status</th></tr></thead>
+            <tbody>
+              {% for a in submitted %}
+                <tr><td>P{{ a.practical.practical_number }}</td><td>{{ a.practical.title }}</td><td>{{ a.practical.subject.code }}</td><td>{{ a.status }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <div class="alert alert-info">No practicals submitted yet.</div>
+      {% endif %}
+    </div>
+    <div>
+      <h3 class="section-title">Pending practicals</h3>
+      {% if pending %}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Practical</th><th>Title</th><th>Subject</th><th>Due</th></tr></thead>
+            <tbody>
+              {% for a in pending %}
+                <tr><td>P{{ a.practical.practical_number }}</td><td>{{ a.practical.title }}</td><td>{{ a.practical.subject.code }}</td><td>{{ a.deadline|date:"d M Y" }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <div class="alert alert-success">All assigned practicals have been submitted.</div>
+      {% endif %}
+    </div>
+  </div>
+
+  <h2 class="section-title">Grades &amp; Faculty Feedback</h2>
+  {% if graded %}
+    {% for a in graded %}
+      <details class="card">
+        <summary>
+          <span>P{{ a.practical.practical_number }} · {{ a.practical.title }} ({{ a.practical.subject.code }})</span>
+          <span class="badge badge-graded">Grade {{ a.submission.evaluation.grade }}</span>
+        </summary>
+        <p><strong>Remarks:</strong> {{ a.submission.evaluation.remarks|default:"No remarks provided." }}</p>
+        {% if a.submission.evaluation.suggestions %}
+          <p class="caption"><strong>Suggestions:</strong> {{ a.submission.evaluation.suggestions }}</p>
+        {% endif %}
+      </details>
+    {% endfor %}
+  {% else %}
+    <div class="alert alert-info">Grades will appear here after faculty evaluation.</div>
+  {% endif %}
+{% endif %}
+{% endblock %}

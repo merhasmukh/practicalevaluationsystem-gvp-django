@@ -1,0 +1,376 @@
+{% extends "base.html" %}
+{% block title %}Administrator Workspace | TPEMS{% endblock %}
+{% block content %}
+<h1 class="page-title">Administrator workspace</h1>
+<p class="caption">Manage master data, faculty, user accounts, bulk imports, evaluation reports, and permissions.</p>
+
+<div class="pill-tabs">
+  <a href="?tab=master&sub=programs" class="pill-tab {% if tab == 'master' %}active{% endif %}">Master data</a>
+  <a href="?tab=faculty" class="pill-tab {% if tab == 'faculty' %}active{% endif %}">Faculty</a>
+  <a href="?tab=users" class="pill-tab {% if tab == 'users' %}active{% endif %}">Users</a>
+  <a href="?tab=import" class="pill-tab {% if tab == 'import' %}active{% endif %}">Import</a>
+  <a href="?tab=reports" class="pill-tab {% if tab == 'reports' %}active{% endif %}">Reports</a>
+  <a href="?tab=permissions" class="pill-tab {% if tab == 'permissions' %}active{% endif %}">Permissions</a>
+</div>
+
+{% if tab == "master" %}
+  <div class="pill-tabs">
+    <a href="?tab=master&sub=programs" class="pill-tab {% if sub == 'programs' %}active{% endif %}">Programmes</a>
+    <a href="?tab=master&sub=departments" class="pill-tab {% if sub == 'departments' %}active{% endif %}">Departments</a>
+    <a href="?tab=master&sub=subjects" class="pill-tab {% if sub == 'subjects' %}active{% endif %}">Subjects</a>
+  </div>
+
+  {% if sub == "programs" %}
+    {% if programs %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Code</th><th>Name</th><th>Department</th><th>Duration (m)</th><th>Semesters</th><th>Subjects</th><th>Students</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for p in programs %}
+              <tr>
+                <td>{{ p.code }}</td><td>{{ p.name }}</td><td>{{ p.department.code|default:"—" }}</td>
+                <td>{{ p.duration_months }}</td><td>{{ p.total_semesters }}</td><td>{{ p.subject_count }}</td><td>{{ p.student_count }}</td>
+                <td>
+                  <form method="post" action="{% url 'academics:admin_program_action' %}" style="display:inline;" onsubmit="return confirm('Delete programme {{ p.code }}?');">
+                    {% csrf_token %}<input type="hidden" name="action" value="delete" /><input type="hidden" name="program_id" value="{{ p.id }}" />
+                    <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+
+    <div class="card">
+      <h3>Add programme</h3>
+      <form method="post" action="{% url 'academics:admin_program_action' %}">
+        {% csrf_token %}<input type="hidden" name="action" value="create" />
+        <div class="form-grid">
+          <div class="form-group"><label>Programme code</label><input type="text" name="code" placeholder="e.g. MCA" required /></div>
+          <div class="form-group"><label>Programme name</label><input type="text" name="name" required /></div>
+          <div class="form-group">
+            <label>Department</label>
+            <select name="department_id">
+              {% for d in departments %}<option value="{{ d.id }}">{{ d.code }} · {{ d.name }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="form-group"><label>Duration (months)</label><input type="number" name="duration_months" value="24" min="1" max="72" /></div>
+          <div class="form-group"><label>Total semesters</label><input type="number" name="total_semesters" value="4" min="1" max="12" /></div>
+        </div>
+        <button type="submit" class="btn btn-primary">Add programme</button>
+      </form>
+    </div>
+
+  {% elif sub == "departments" %}
+    {% if departments %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Code</th><th>Name</th><th>Programmes</th><th>Subjects</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for d in departments %}
+              <tr>
+                <td>{{ d.code }}</td><td>{{ d.name }}</td><td>{{ d.program_count }}</td><td>{{ d.subject_count }}</td>
+                <td>
+                  <form method="post" action="{% url 'academics:admin_department_action' %}" style="display:inline;" onsubmit="return confirm('Delete department {{ d.code }}?');">
+                    {% csrf_token %}<input type="hidden" name="action" value="delete" /><input type="hidden" name="department_id" value="{{ d.id }}" />
+                    <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+    <div class="card">
+      <h3>Add department</h3>
+      <form method="post" action="{% url 'academics:admin_department_action' %}">
+        {% csrf_token %}<input type="hidden" name="action" value="create" />
+        <div class="form-grid">
+          <div class="form-group"><label>Department code</label><input type="text" name="code" required /></div>
+          <div class="form-group"><label>Department name</label><input type="text" name="name" required /></div>
+        </div>
+        <button type="submit" class="btn btn-primary">Add department</button>
+      </form>
+    </div>
+
+  {% else %}
+    <details class="card">
+      <summary>📥 Bulk Subject Import</summary>
+      <div style="margin:0.75rem 0;"><a href="{% url 'academics:download_subject_template' %}" class="btn btn-secondary btn-sm">Download sample template</a></div>
+      <form method="post" action="{% url 'academics:admin_subject_action' %}" enctype="multipart/form-data">
+        {% csrf_token %}<input type="hidden" name="action" value="bulk_import" />
+        <div class="form-group"><input type="file" name="excel_file" accept=".xlsx,.xls" required /></div>
+        <button type="submit" class="btn btn-primary">Import subjects</button>
+      </form>
+    </details>
+
+    {% if programs and subjects %}
+      <details class="card">
+        <summary>🔗 Bulk Assign Subjects to Programme &amp; Semester</summary>
+        <form method="post" action="{% url 'academics:admin_subject_action' %}" style="margin-top:0.75rem;">
+          {% csrf_token %}<input type="hidden" name="action" value="bulk_assign_program" />
+          <div class="form-grid">
+            <div class="form-group"><label>Programme</label><select name="program_id">{% for p in programs %}<option value="{{ p.id }}">{{ p.code }} · {{ p.name }}</option>{% endfor %}</select></div>
+            <div class="form-group"><label>Semester</label><input type="number" name="semester" min="1" max="12" value="1" /></div>
+          </div>
+          <div class="form-group"><label>Subjects</label><select name="subject_ids" multiple size="6">{% for s in subjects %}<option value="{{ s.id }}">{{ s.code }} · {{ s.name }}</option>{% endfor %}</select></div>
+          <button type="submit" class="btn btn-primary">Assign Selected Subjects</button>
+        </form>
+      </details>
+    {% endif %}
+
+    {% if subjects %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Code</th><th>Name</th><th>Programme</th><th>Semester</th><th>Department</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for s in subjects %}
+              <tr>
+                <td>{{ s.code }}</td><td>{{ s.name }}</td><td>{{ s.program.code|default:"—" }}</td><td>{{ s.semester }}</td><td>{{ s.department.code }}</td>
+                <td>
+                  <form method="post" action="{% url 'academics:admin_subject_action' %}" style="display:inline;" onsubmit="return confirm('Delete subject {{ s.code }}?');">
+                    {% csrf_token %}<input type="hidden" name="action" value="delete" /><input type="hidden" name="subject_id" value="{{ s.id }}" />
+                    <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+
+    <div class="card">
+      <h3>Add subject</h3>
+      <form method="post" action="{% url 'academics:admin_subject_action' %}">
+        {% csrf_token %}<input type="hidden" name="action" value="create" />
+        <div class="form-grid">
+          <div class="form-group"><label>Subject code</label><input type="text" name="code" required /></div>
+          <div class="form-group"><label>Subject name</label><input type="text" name="name" required /></div>
+          <div class="form-group"><label>Programme</label><select name="program_id">{% for p in programs %}<option value="{{ p.id }}">{{ p.code }} · {{ p.name }}</option>{% endfor %}</select></div>
+          <div class="form-group"><label>Semester</label><input type="number" name="semester" min="1" max="12" value="1" required /></div>
+          <div class="form-group"><label>Department</label><select name="department_id">{% for d in departments %}<option value="{{ d.id }}">{{ d.code }} · {{ d.name }}</option>{% endfor %}</select></div>
+        </div>
+        <button type="submit" class="btn btn-primary">Add subject</button>
+      </form>
+    </div>
+  {% endif %}
+
+{% elif tab == "faculty" %}
+  {% if faculty_users %}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Assigned subjects</th><th>Active</th><th>Actions</th></tr></thead>
+        <tbody>
+          {% for f in faculty_users %}
+            <tr>
+              <td>{{ f.full_name }}</td><td>{{ f.username }}</td><td>{{ f.email }}</td>
+              <td>{% for link in f.faculty_subjects.all %}{{ link.subject.code }}{% if not forloop.last %}, {% endif %}{% empty %}—{% endfor %}</td>
+              <td>{{ f.is_active|yesno:"Yes,No" }}</td>
+              <td>
+                <form method="post" action="{% url 'academics:admin_faculty_action' %}" style="display:inline;" onsubmit="return confirm('Delete {{ f.full_name }}?');">
+                  {% csrf_token %}<input type="hidden" name="action" value="delete" /><input type="hidden" name="faculty_id" value="{{ f.id }}" />
+                  <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+
+  <div class="card">
+    <h3>Add faculty profile</h3>
+    <form method="post" action="{% url 'academics:admin_faculty_action' %}">
+      {% csrf_token %}<input type="hidden" name="action" value="create" /><input type="hidden" name="mode" value="new" />
+      <div class="form-grid">
+        <div class="form-group"><label>Username</label><input type="text" name="username" required /></div>
+        <div class="form-group"><label>Full name</label><input type="text" name="full_name" required /></div>
+        <div class="form-group"><label>Email</label><input type="email" name="email" required /></div>
+        <div class="form-group"><label>Temporary password</label><input type="password" name="password" required /></div>
+      </div>
+      <div class="form-group">
+        <label>Assigned subjects</label>
+        <select name="subject_ids" multiple size="5">{% for s in all_subjects %}<option value="{{ s.id }}">{{ s.code }} · {{ s.name }}</option>{% endfor %}</select>
+      </div>
+      <button type="submit" class="btn btn-primary">Create faculty profile</button>
+    </form>
+  </div>
+
+  {% if faculty_users %}
+    <div class="card">
+      <h3>Edit faculty subjects &amp; status</h3>
+      {% for f in faculty_users %}
+        <details style="margin-bottom:0.6rem; border:1px solid var(--border); border-radius:8px; padding:0.65rem;">
+          <summary style="cursor:pointer; font-weight:600;">{{ f.full_name }} ({{ f.username }})</summary>
+          <form method="post" action="{% url 'academics:admin_faculty_action' %}" style="margin-top:0.75rem;">
+            {% csrf_token %}<input type="hidden" name="action" value="update" /><input type="hidden" name="faculty_id" value="{{ f.id }}" />
+            <div class="form-grid">
+              <div class="form-group"><label>Full name</label><input type="text" name="full_name" value="{{ f.full_name }}" /></div>
+              <div class="form-group"><label>Email</label><input type="email" name="email" value="{{ f.email }}" /></div>
+              <div class="form-group"><label>Reset password (optional)</label><input type="password" name="new_password" /></div>
+              <div class="form-group"><label><input type="checkbox" name="is_active" {% if f.is_active %}checked{% endif %} style="width:auto;" /> Active</label></div>
+            </div>
+            <div class="form-group">
+              <label>Assigned subjects</label>
+              <select name="subject_ids" multiple size="5">
+                {% for s in all_subjects %}
+                  <option value="{{ s.id }}" {% for link in f.faculty_subjects.all %}{% if link.subject_id == s.id %}selected{% endif %}{% endfor %}>{{ s.code }} · {{ s.name }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
+          </form>
+        </details>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+{% elif tab == "users" %}
+  <div class="card">
+    <h3>Students by Programme &amp; Semester</h3>
+    <form method="get" style="max-width:340px; margin-bottom:1rem;">
+      <input type="hidden" name="tab" value="users" />
+      <select name="program_id" onchange="this.form.submit()">
+        <option value="">All Programmes</option>
+        {% for p in programs %}<option value="{{ p.id }}" {% if selected_program_id == p.id %}selected{% endif %}>{{ p.code }} · {{ p.name }}</option>{% endfor %}
+      </select>
+    </form>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Enrollment</th><th>Name</th><th>Email</th><th>Programme</th><th>Semester</th><th>Active</th></tr></thead>
+        <tbody>
+          {% for s in students %}
+            <tr><td>{{ s.enrollment_no }}</td><td>{{ s.user.full_name }}</td><td>{{ s.user.email }}</td><td>{{ s.program_ref.code|default:s.program }}</td><td>{{ s.semester }}</td><td>{{ s.user.is_active|yesno:"Yes,No" }}</td></tr>
+          {% empty %}
+            <tr><td colspan="6">No students found.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Create user account</h3>
+    <form method="post" action="{% url 'academics:admin_user_action' %}">
+      {% csrf_token %}<input type="hidden" name="action" value="create" />
+      <div class="form-grid">
+        <div class="form-group"><label>Role</label><select name="role_id">{% for r in roles %}<option value="{{ r.id }}" {% if r.name == "Student" %}selected{% endif %}>{{ r.name }}</option>{% endfor %}</select></div>
+        <div class="form-group"><label>Username / Enrollment No.</label><input type="text" name="username" required /></div>
+        <div class="form-group"><label>Full name</label><input type="text" name="full_name" required /></div>
+        <div class="form-group"><label>Email</label><input type="email" name="email" required /></div>
+        <div class="form-group"><label>Temporary password</label><input type="password" name="password" required /></div>
+        <div class="form-group"><label>Programme (if Student)</label><select name="program_id">{% for p in programs %}<option value="{{ p.id }}">{{ p.code }} · {{ p.name }}</option>{% endfor %}</select></div>
+        <div class="form-group"><label>Semester (if Student)</label><input type="number" name="semester" value="1" min="1" max="12" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary">Create user</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h3>All users</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Username</th><th>Name</th><th>Email</th><th>Role</th><th>Active</th><th>Action</th></tr></thead>
+        <tbody>
+          {% for u in all_users %}
+            <tr>
+              <td>{{ u.username }}</td><td>{{ u.full_name }}</td><td>{{ u.email }}</td><td>{{ u.role.name|default:"—" }}</td><td>{{ u.is_active|yesno:"Yes,No" }}</td>
+              <td>
+                <form method="post" action="{% url 'academics:admin_user_action' %}" style="display:inline;" onsubmit="return confirm('Delete user {{ u.username }}?');">
+                  {% csrf_token %}<input type="hidden" name="action" value="delete" /><input type="hidden" name="user_id" value="{{ u.id }}" />
+                  <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+{% elif tab == "import" %}
+  <div class="card">
+    <h3>Bulk user import</h3>
+    <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:1rem;">
+      <a href="{% url 'academics:download_user_template' 'student' %}" class="btn btn-secondary btn-sm">⬇ Student Template</a>
+      <a href="{% url 'academics:download_user_template' 'faculty' %}" class="btn btn-secondary btn-sm">⬇ Faculty Template</a>
+      <a href="{% url 'academics:download_user_template' 'admin' %}" class="btn btn-secondary btn-sm">⬇ Admin Template</a>
+    </div>
+    <form method="post" action="{% url 'academics:admin_bulk_user_import' %}" enctype="multipart/form-data">
+      {% csrf_token %}
+      <div class="form-grid">
+        <div class="form-group">
+          <label>Import type</label>
+          <select name="import_type">
+            <option value="student" {% if import_type == "student" %}selected{% endif %}>Student</option>
+            <option value="faculty" {% if import_type == "faculty" %}selected{% endif %}>Faculty</option>
+            <option value="admin" {% if import_type == "admin" %}selected{% endif %}>Admin</option>
+          </select>
+        </div>
+        <div class="form-group"><label>Excel file</label><input type="file" name="excel_file" accept=".xlsx,.xls" required /></div>
+      </div>
+      <button type="submit" class="btn btn-primary">Validate &amp; Import</button>
+    </form>
+  </div>
+
+{% elif tab == "reports" %}
+  <div class="card">
+    <div class="card-header">
+      <h3 style="margin:0;">Evaluation report</h3>
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+        <a href="{% url 'reports:admin_export_csv' %}" class="btn btn-secondary btn-sm">Download CSV</a>
+        <a href="{% url 'reports:admin_export_xlsx' %}" class="btn btn-secondary btn-sm">Download XLSX</a>
+        <a href="{% url 'reports:admin_export_pdf' %}" class="btn btn-primary btn-sm">Download PDF</a>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Enrollment</th><th>Subject</th><th>Practical</th><th>Status</th><th>GitHub URL</th><th>Grade</th></tr></thead>
+        <tbody>
+          {% for a in report_rows %}
+            <tr>
+              <td>{{ a.student.enrollment_no }}</td>
+              <td>{{ a.practical.subject.code }}</td>
+              <td>P{{ a.practical.practical_number }}</td>
+              <td>{{ a.status }}</td>
+              <td>{% if a.submission %}{{ a.submission.github_url|truncatechars:45 }}{% endif %}</td>
+              <td>{% if a.submission and a.submission.evaluation %}{{ a.submission.evaluation.grade }}{% endif %}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="6">No records available.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+{% elif tab == "permissions" %}
+  <div class="card">
+    <h3>Create permission</h3>
+    <form method="post" action="{% url 'academics:admin_permission_action' %}">
+      {% csrf_token %}<input type="hidden" name="action" value="create_permission" />
+      <div class="form-grid">
+        <div class="form-group"><label>Permission code</label><input type="text" name="code" placeholder="e.g. faculty.access" required /></div>
+        <div class="form-group"><label>Description</label><input type="text" name="description" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary">Create permission</button>
+    </form>
+  </div>
+  {% if permissions and roles %}
+    <div class="card">
+      <h3>Grant permission to roles</h3>
+      <form method="post" action="{% url 'academics:admin_permission_action' %}">
+        {% csrf_token %}<input type="hidden" name="action" value="grant_permission" />
+        <div class="form-group"><label>Permission</label><select name="permission_id">{% for p in permissions %}<option value="{{ p.id }}">{{ p.code }}</option>{% endfor %}</select></div>
+        <div class="form-group"><label>Roles</label><select name="role_ids" multiple size="5">{% for r in roles %}<option value="{{ r.id }}">{{ r.name }}</option>{% endfor %}</select></div>
+        <button type="submit" class="btn btn-primary">Grant permission</button>
+      </form>
+    </div>
+  {% endif %}
+{% endif %}
+{% endblock %}

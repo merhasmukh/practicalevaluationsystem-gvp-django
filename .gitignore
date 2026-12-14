@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# TPEMS Django runtime directories
+staticfiles/
+media/
+logs/
+*.sqlite3*
+*.db*

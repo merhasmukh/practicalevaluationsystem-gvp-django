@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+{% block title %}Dashboard | TPEMS{% endblock %}
+{% block content %}
+<h1 class="page-title">Good day, {{ user.full_name|default:user.username }}</h1>
+<p class="caption">
+  Viewing as <strong>{{ active_view }}</strong>
+  {% if active_view == "Administrator" %}
+    · Switch between practical tracking and interactive analytics.
+  {% else %}
+    · Practical tracking and submission search.
+  {% endif %}
+</p>
+
+{% if active_view == "Administrator" %}
+  <div class="pill-tabs">
+    <a href="?view=tracking" class="pill-tab {% if view_mode != 'analytics' %}active{% endif %}">📋 Practical tracking</a>
+    <a href="?view=analytics" class="pill-tab {% if view_mode == 'analytics' %}active{% endif %}">📈 Interactive analytics</a>
+  </div>
+{% endif %}
+
+{% if view_mode == "analytics" and active_view == "Administrator" %}
+  <div class="metrics-grid">
+    <div class="metric-card"><small>Average Grade</small><div class="metric-val">{{ avg_grade }}</div></div>
+    <div class="metric-card"><small>Highest Grade</small><div class="metric-val">{{ highest_grade }}</div></div>
+    <div class="metric-card"><small>Lowest Grade</small><div class="metric-val">{{ lowest_grade }}</div></div>
+    <div class="metric-card"><small>Pass %</small><div class="metric-val">{{ pass_pct }}</div></div>
+    <div class="metric-card"><small>Fail %</small><div class="metric-val">{{ fail_pct }}</div></div>
+  </div>
+
+  <div class="metrics-grid">
+    <div class="metric-card"><small>Total Records</small><div class="metric-val">{{ total_records }}</div></div>
+    <div class="metric-card"><small>Submitted</small><div class="metric-val">{{ submitted_count }}</div></div>
+    <div class="metric-card"><small>Evaluated</small><div class="metric-val">{{ evaluated_count }}</div></div>
+    <div class="metric-card"><small>Export</small><div style="margin-top:0.35rem;"><a href="{% url 'reports:admin_export_csv' %}" class="btn btn-primary btn-sm">Download CSV</a></div></div>
+  </div>
+
+  <div class="form-grid">
+    <div class="card">
+      <h3 class="section-title">Grade distribution</h3>
+      <canvas id="gradeChart" height="180"></canvas>
+    </div>
+    <div class="card">
+      <h3 class="section-title">Assignment status breakdown</h3>
+      <canvas id="statusChart" height="180"></canvas>
+    </div>
+  </div>
+{% else %}
+  {% if active_view == "Faculty" and subject_stats %}
+    <h2 class="section-title">Subject analytics overview</h2>
+    <div class="metrics-grid">
+      <div class="metric-card"><small>Graded</small><div class="metric-val">{{ agg_graded }}</div></div>
+      <div class="metric-card"><small>Pending Evaluation</small><div class="metric-val">{{ agg_pending_eval }}</div></div>
+      <div class="metric-card"><small>Pending Submission</small><div class="metric-val">{{ agg_pending_sub }}</div></div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Subject</th><th>Graded</th><th>Pending Evaluation</th><th>Pending Submission</th></tr></thead>
+        <tbody>
+          {% for row in subject_stats %}
+            <tr>
+              <td>{{ row.subject }}</td>
+              <td>{{ row.graded }}</td>
+              <td>{{ row.pending_eval }}</td>
+              <td>{{ row.pending_sub }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+
+  <h2 class="section-title">Search and filter practicals</h2>
+  <form method="get" class="card">
+    <input type="hidden" name="view" value="{{ view_mode }}" />
+    <div class="form-grid">
+      <div class="form-group" style="margin-bottom:0;">
+        <label for="q">Search by name, enrollment, subject, or status</label>
+        <input id="q" type="text" name="q" value="{{ search_term }}" placeholder="Type to filter..." />
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label for="status">Status</label>
+        <select id="status" name="status">
+          <option value="All" {% if status_filter == "All" %}selected{% endif %}>All</option>
+          <option value="Assigned" {% if status_filter == "Assigned" %}selected{% endif %}>Assigned</option>
+          <option value="Submitted" {% if status_filter == "Submitted" %}selected{% endif %}>Submitted</option>
+          <option value="Late" {% if status_filter == "Late" %}selected{% endif %}>Late</option>
+          <option value="Evaluated" {% if status_filter == "Evaluated" %}selected{% endif %}>Evaluated</option>
+        </select>
+      </div>
+      <div style="display:flex; align-items:flex-end; gap:0.5rem;">
+        <button type="submit" class="btn btn-primary">Filter</button>
+        <a href="{% url 'dashboard:home' %}" class="btn btn-secondary">Reset</a>
+      </div>
+    </div>
+  </form>
+
+  {% if page_obj.object_list %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Student</th><th>Enrollment</th><th>Practical</th><th>Subject</th><th>Deadline</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          {% for a in page_obj %}
+            <tr>
+              <td>{{ a.student.user.full_name }}</td>
+              <td>{{ a.student.enrollment_no }}</td>
+              <td>P{{ a.practical.practical_number }} · {{ a.practical.title }}</td>
+              <td>{{ a.practical.subject.code }}</td>
+              <td>{{ a.deadline|date:"d M Y" }}</td>
+              <td><span class="badge badge-{{ a.status|lower }}">{{ a.status }}</span></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if page_obj.paginator.num_pages > 1 %}
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span class="caption">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} ({{ page_obj.paginator.count }} records)</span>
+        <div style="display:flex; gap:0.5rem;">
+          {% if page_obj.has_previous %}
+            <a class="btn btn-secondary btn-sm" href="?page={{ page_obj.previous_page_number }}&q={{ search_term|urlencode }}&status={{ status_filter }}">Previous</a>
+          {% endif %}
+          {% if page_obj.has_next %}
+            <a class="btn btn-secondary btn-sm" href="?page={{ page_obj.next_page_number }}&q={{ search_term|urlencode }}&status={{ status_filter }}">Next</a>
+          {% endif %}
+        </div>
+      </div>
+    {% endif %}
+  {% else %}
+    <div class="alert alert-info">No matching practicals found.</div>
+  {% endif %}
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+{% if view_mode == "analytics" and active_view == "Administrator" %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<script>
+  const gradeData = {{ grade_chart_json|safe }};
+  const statusData = {{ status_chart_json|safe }};
+  if (document.getElementById('gradeChart')) {
+    new Chart(document.getElementById('gradeChart'), {
+      type: 'bar',
+      data: { labels: gradeData.labels, datasets: [{ label: 'Count', data: gradeData.values, backgroundColor: '#8f5c32' }] },
+      options: { plugins: { legend: { display: false } } }
+    });
+  }
+  if (document.getElementById('statusChart')) {
+    new Chart(document.getElementById('statusChart'), {
+      type: 'doughnut',
+      data: {
+        labels: statusData.labels,
+        datasets: [{ data: statusData.values, backgroundColor: ['#8f5c32', '#16a34a', '#f59e0b', '#dc2626', '#1e3a8a'] }]
+      }
+    });
+  }
+</script>
+{% endif %}
+{% endblock %}

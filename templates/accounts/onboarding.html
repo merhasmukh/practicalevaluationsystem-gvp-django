@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Student Onboarding | TPEMS{% endblock %}
+{% block auth_content %}
+<div class="auth-card">
+  <div style="text-align:center; margin-bottom:1rem;">
+    <img src="{% static 'images/gujarat-vidyapith-logo.png' %}" alt="Gujarat Vidyapith" class="auth-logo" style="width:90px;" />
+    <h2 style="margin:0;">🎓 First-Time Student Profile Setup</h2>
+    <p class="caption">Signing in as <strong>{{ email }}</strong></p>
+  </div>
+
+  <form method="post" action="{% url 'accounts:google_onboarding' %}">
+    {% csrf_token %}
+    <div class="form-group">
+      <label>Enrollment Number</label>
+      <input type="text" value="{{ enrollment_no }}" disabled />
+    </div>
+    <div class="form-group">
+      <label for="ob_name">Full Name</label>
+      <input id="ob_name" type="text" name="full_name" value="{{ default_name }}" required />
+    </div>
+    <div class="form-group">
+      <label for="ob_dept">Department</label>
+      <select id="ob_dept" name="department_id"
+              hx-get="{% url 'accounts:program_options' %}"
+              hx-target="#ob_program"
+              hx-include="#ob_dept">
+        {% for d in departments %}
+          <option value="{{ d.id }}">{{ d.code }} · {{ d.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-grid">
+      <div class="form-group">
+        <label for="ob_program">Programme</label>
+        <select id="ob_program" name="program_id">
+          {% for p in programs %}
+            <option value="{{ p.id }}">{{ p.code }} · {{ p.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="ob_sem">Current Semester</label>
+        <select id="ob_sem" name="semester">
+          {% for s in semesters %}
+            <option value="{{ s }}">Semester {{ s }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div style="display:flex; gap:0.75rem;">
+      <button type="submit" class="btn btn-primary" style="flex:2;">Complete Setup &amp; Enter Dashboard</button>
+      <button type="submit" name="cancel" value="1" class="btn btn-secondary" style="flex:1;">Cancel</button>
+    </div>
+  </form>
+</div>
+{% endblock %}

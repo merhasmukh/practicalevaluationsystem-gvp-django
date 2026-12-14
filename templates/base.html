@@ -1,0 +1,94 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}TPEMS | Gujarat Vidyapith{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'css/tpems.css' %}" />
+  <script src="{% static 'js/htmx.min.js' %}" defer></script>
+  {% block extra_head %}{% endblock %}
+</head>
+<body hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
+{% if user.is_authenticated %}
+  <div class="mobile-topbar">
+    <span><strong>🎓 TPEMS · Gujarat Vidyapith</strong></span>
+    <button type="button" class="sidebar-btn" style="width:auto; padding:0.3rem 0.75rem;" onclick="document.getElementById('tpems-sidebar').classList.toggle('open')">Menu</button>
+  </div>
+  <div class="app-shell">
+    <aside id="tpems-sidebar" class="sidebar">
+      <div>
+        <div class="sidebar-brand">Practical Evaluation System</div>
+        <div class="sidebar-user">{{ user.full_name }} · {{ tpems_role|default:"User" }}</div>
+
+        {% if tpems_role == "Administrator" %}
+          <form method="post" action="{% url 'accounts:switch_view' %}" style="margin-bottom:0.75rem;">
+            {% csrf_token %}
+            <label for="active_view_select" style="color:#f8efe4; font-size:0.78rem; margin-bottom:0.25rem;">👁️ View as</label>
+            <select id="active_view_select" name="active_view" class="sidebar-select" onchange="this.form.submit()">
+              <option value="Administrator" {% if tpems_active_view == "Administrator" %}selected{% endif %}>Administrator</option>
+              <option value="Faculty" {% if tpems_active_view == "Faculty" %}selected{% endif %}>Faculty</option>
+            </select>
+          </form>
+        {% endif %}
+
+        {% if tpems_active_view == "Administrator" %}
+          <div class="sidebar-caption">Manages master data, faculty, and users.</div>
+        {% elif tpems_active_view == "Faculty" %}
+          <div class="sidebar-caption">Works within the subjects assigned to you.</div>
+        {% endif %}
+
+        <nav class="sidebar-nav">
+          <a href="{% url 'dashboard:home' %}" class="nav-link {% if request.resolver_match.namespace == 'dashboard' %}active{% endif %}">📊 Dashboard</a>
+          {% if tpems_role == "Administrator" and tpems_active_view == "Administrator" %}
+            <a href="{% url 'academics:admin_workspace' %}" class="nav-link {% if 'admin' in request.resolver_match.url_name %}active{% endif %}">🏛️ Administration</a>
+          {% endif %}
+          {% if tpems_role == "Administrator" or tpems_role == "Faculty" %}
+            {% if tpems_active_view == "Faculty" or tpems_role == "Faculty" %}
+              <a href="{% url 'academics:faculty_workspace' %}" class="nav-link {% if 'faculty' in request.resolver_match.url_name or 'evaluate' in request.resolver_match.url_name %}active{% endif %}">📚 My subjects</a>
+            {% endif %}
+          {% endif %}
+          {% if tpems_role == "Student" %}
+            <a href="{% url 'evaluations:student_practicals' %}" class="nav-link {% if request.resolver_match.url_name == 'student_practicals' %}active{% endif %}">💻 Practicals</a>
+          {% endif %}
+        </nav>
+
+        <form method="post" action="{% url 'accounts:logout' %}">
+          {% csrf_token %}
+          <button type="submit" class="sidebar-btn">Sign out</button>
+        </form>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-brand">🎓 Gujarat Vidyapith</div>
+        <div class="sidebar-footer-sub">Dept. of Computer Science</div>
+        <div class="sidebar-footer-copy">© 2026 · Practical Evaluation System</div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <div class="container-inner">
+        {% if messages %}
+          {% for message in messages %}
+            <div class="alert alert-{{ message.tags|default:'info' }}">{{ message }}</div>
+          {% endfor %}
+        {% endif %}
+        {% block content %}{% endblock %}
+      </div>
+    </main>
+  </div>
+{% else %}
+  <main class="auth-wrap">
+    <div style="width:100%; max-width:520px;">
+      {% if messages %}
+        {% for message in messages %}
+          <div class="alert alert-{{ message.tags|default:'info' }}">{{ message }}</div>
+        {% endfor %}
+      {% endif %}
+      {% block auth_content %}{% endblock %}
+    </div>
+  </main>
+{% endif %}
+{% block extra_scripts %}{% endblock %}
+</body>
+</html>

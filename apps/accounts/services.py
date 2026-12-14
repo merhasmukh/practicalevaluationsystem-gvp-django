@@ -1,0 +1,482 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+import urllib.parse
+from datetime import timedelta
+
+import bcrypt
+import requests
+from django.conf import settings
+from django.contrib.auth.hashers import check_password
+from django.core.mail import send_mail
+from django.db import transaction
+from django.db.models import Q
+
+from apps.academics.models import Program
+from apps.accounts.models import LoginLog, PasswordReset, Role, Student, User
+from apps.core.models import utc_now
+
+MAX_FAILED_ATTEMPTS = 5
+RESET_TOKEN_TTL_MINUTES = 30
+MIN_PASSWORD_LENGTH = 6
+
+GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v3/userinfo"
+
+STUDENT_EMAIL_RE = re.compile(r"^(\d{9}|\d{12})(?:\.gvp)?@gujaratvidyapith\.org$", re.IGNORECASE)
+
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    if not password or not password_hash:
+        return False
+    if password_hash.startswith(("$2b$", "$2a$", "$2y$")):
+        try:
+            return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+        except Exception:
+            return False
+    return check_password(password, password_hash)
+
+
+def ensure_role(role_name: str) -> Role:
+    role, _ = Role.objects.get_or_create(name=role_name)
+    return role
+
+
+def get_client_ip(request) -> str | None:
+    if request is None:
+        return None
+    xff = request.META.get("HTTP_X_FORWARDED_FOR")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.META.get("REMOTE_ADDR")
+
+
+def record_login(
+    user: User | None,
+    username: str,
+    role: str | None,
+    status: str,
+    ip: str | None = None,
+    browser: str | None = None,
+    os_name: str | None = None,
+) -> LoginLog:
+    return LoginLog.objects.create(
+        user=user,
+        username=username,
+        role=role,
+        login_time=utc_now(),
+        ip_address=ip,
+        browser=(browser or "")[:200] or None,
+        os=(os_name or "")[:200] or None,
+        status=status,
+    )
+
+
+def authenticate_user_credentials(
+    username_or_email: str,
+    password: str,
+    role_name: str | None = None,
+    ip: str | None = None,
+    browser: str | None = None,
+) -> User | None:
+    identifier = (username_or_email or "").strip()
+    if not identifier or not password:
+        return None
+
+    user = (
+        User.objects.select_related("role", "student")
+        .filter(Q(username__iexact=identifier) | Q(email__iexact=identifier))
+        .first()
+    )
+    if not user or not user.is_active:
+        record_login(user, identifier, role_name, "failed:invalid-credentials", ip, browser)
+        return None
+    if user.account_locked:
+        record_login(user, identifier, role_name, "failed:account-locked", ip, browser)
+        return None
+
+    if not verify_password(password, user.password):
+        user.failed_attempts = (user.failed_attempts or 0) + 1
+        status = "failed:invalid-credentials"
+        if user.failed_attempts >= MAX_FAILED_ATTEMPTS:
+            user.account_locked = True
+            status = "failed:account-locked"
+        user.save(update_fields=["failed_attempts", "account_locked"])
+        record_login(user, identifier, role_name, status, ip, browser)
+        return None
+
+    if role_name and (not user.role or user.role.name.lower() != role_name.lower()):
+        record_login(user, identifier, role_name, "failed:role-mismatch", ip, browser)
+        return None
+
+    user.failed_attempts = 0
+    user.account_locked = False
+    user.last_login = utc_now()
+    user.save(update_fields=["failed_attempts", "account_locked", "last_login"])
+    record_login(user, user.username, user.role.name if user.role else None, "success", ip, browser)
+    return user
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_password_reset(user: User) -> tuple[PasswordReset, str]:
+    PasswordReset.objects.filter(user=user, used=False).update(used=True)
+    raw_token = secrets.token_urlsafe(48)
+    now = utc_now()
+    pr = PasswordReset.objects.create(
+        user=user,
+        token=_hash_token(raw_token),
+        created_at=now,
+        expires_at=now + timedelta(minutes=RESET_TOKEN_TTL_MINUTES),
+        used=False,
+    )
+    return pr, raw_token
+
+
+def verify_password_reset(token: str) -> User | None:
+    pr = PasswordReset.objects.select_related("user").filter(token=_hash_token(token), used=False).first()
+    if not pr or pr.expires_at < utc_now():
+        return None
+    return pr.user
+
+
+def consume_password_reset(token: str, new_password: str) -> tuple[bool, str]:
+    if len(new_password or "") < MIN_PASSWORD_LENGTH:
+        return False, f"Password must be at least {MIN_PASSWORD_LENGTH} characters long."
+    pr = PasswordReset.objects.select_related("user").filter(token=_hash_token(token), used=False).first()
+    if not pr or pr.expires_at < utc_now():
+        return False, "Reset link is invalid or expired."
+    user = pr.user
+    user.password = hash_password(new_password)
+    user.failed_attempts = 0
+    user.account_locked = False
+    user.save(update_fields=["password", "failed_attempts", "account_locked"])
+    pr.used = True
+    pr.save(update_fields=["used"])
+    return True, "Password updated successfully."
+
+
+def send_password_reset_email(user: User, reset_url: str) -> None:
+    subject = "TPEMS Password Reset"
+    message = (
+        f"Hello {user.full_name},\n\n"
+        f"Use the link below within {RESET_TOKEN_TTL_MINUTES} minutes to reset your password:\n"
+        f"{reset_url}\n"
+    )
+    send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False)
+
+
+# ── Student Self-Registration ────────────────────────────────────────────────
+
+def parse_enrollment_from_email(email: str) -> str | None:
+    if not email:
+        return None
+    m = STUDENT_EMAIL_RE.match(email.strip())
+    if m:
+        return m.group(1)
+    prefix = email.strip().split("@")[0].split(".gvp")[0]
+    if re.match(r"^(\d{9}|\d{12})$", prefix):
+        return prefix
+    return None
+
+
+def validate_student_email(email: str) -> str | None:
+    if not email or "@" not in email:
+        return "Please enter a valid email address."
+    if not email.lower().endswith("@gujaratvidyapith.org"):
+        return "Only @gujaratvidyapith.org institutional emails are accepted for student registration."
+    if not parse_enrollment_from_email(email):
+        return "Your email must begin with a 9-digit or 12-digit enrollment number (e.g. 202301234@gujaratvidyapith.org)."
+    return None
+
+
+def register_student(
+    email: str,
+    password: str,
+    confirm_password: str,
+    full_name: str,
+    program_id: int,
+    semester: int,
+    ip: str | None = None,
+) -> tuple[User | None, str | None]:
+    email = (email or "").strip().lower()
+    email_err = validate_student_email(email)
+    if email_err:
+        return None, email_err
+
+    enrollment_no = parse_enrollment_from_email(email)
+    if not enrollment_no:
+        return None, "Unable to determine enrollment number from your email address."
+
+    full_name = (full_name or "").strip()
+    if not full_name:
+        return None, "Please enter your full name."
+
+    if not password:
+        return None, "Please enter a password."
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return None, f"Password must be at least {MIN_PASSWORD_LENGTH} characters long."
+    if password != confirm_password:
+        return None, "Passwords do not match. Please re-enter."
+
+    program = Program.objects.filter(id=program_id).first()
+    if not program:
+        return None, "Selected programme does not exist. Please contact your administrator."
+    if semester < 1 or semester > program.total_semesters:
+        return None, f"Semester must be between 1 and {program.total_semesters} for {program.code}."
+
+    if User.objects.filter(email__iexact=email).exists():
+        return None, "An account with this email address already exists. Please sign in instead."
+    if User.objects.filter(username=enrollment_no).exists():
+        return None, f"An account with enrollment number '{enrollment_no}' already exists. Please sign in instead."
+    if Student.objects.filter(enrollment_no=enrollment_no).exists():
+        return None, f"Enrollment number '{enrollment_no}' is already registered."
+
+    with transaction.atomic():
+        student_role = ensure_role("Student")
+        user = User.objects.create(
+            username=enrollment_no,
+            full_name=full_name,
+            email=email,
+            password=hash_password(password),
+            role=student_role,
+            is_active=True,
+            account_locked=False,
+            last_login=utc_now(),
+        )
+        Student.objects.create(
+            user=user,
+            enrollment_no=enrollment_no,
+            semester=semester,
+            program=program.code,
+            program_ref=program,
+        )
+        record_login(user, user.username, "Student", "success:local-registration", ip)
+    return user, None
+
+
+# ── Google OAuth 2.0 ─────────────────────────────────────────────────────────
+
+def is_google_auth_configured() -> bool:
+    return bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET)
+
+
+def get_google_auth_url(state: str | None = None, redirect_uri: str | None = None) -> str:
+    params = {
+        "client_id": settings.GOOGLE_CLIENT_ID,
+        "redirect_uri": redirect_uri or settings.GOOGLE_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "access_type": "offline",
+        "prompt": "select_account",
+    }
+    if settings.GOOGLE_HOSTED_DOMAIN:
+        params["hd"] = settings.GOOGLE_HOSTED_DOMAIN
+    if state:
+        params["state"] = state
+    return f"{GOOGLE_AUTH_ENDPOINT}?{urllib.parse.urlencode(params)}"
+
+
+def exchange_code_for_user_info(code: str, redirect_uri: str | None = None) -> tuple[dict | None, str | None]:
+    if not is_google_auth_configured():
+        return None, "Google OAuth is not configured."
+    payload = {
+        "client_id": settings.GOOGLE_CLIENT_ID,
+        "client_secret": settings.GOOGLE_CLIENT_SECRET,
+        "code": code,
+        "grant_type": "authorization_code",
+        "redirect_uri": redirect_uri or settings.GOOGLE_REDIRECT_URI,
+    }
+    try:
+        resp = requests.post(GOOGLE_TOKEN_ENDPOINT, data=payload, timeout=10)
+        if resp.status_code != 200:
+            try:
+                err_data = resp.json()
+                err_desc = err_data.get("error_description") or err_data.get("error") or resp.text
+            except Exception:
+                err_desc = resp.text
+            return None, f"Google OAuth Error ({resp.status_code}): {err_desc}"
+        token_data = resp.json()
+        access_token = token_data.get("access_token")
+        if not access_token:
+            return None, "Google returned a success response without an access token."
+        info_resp = requests.get(
+            GOOGLE_USERINFO_ENDPOINT,
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=10,
+        )
+        if info_resp.status_code != 200:
+            return None, f"Failed to fetch Google profile info ({info_resp.status_code})."
+        return info_resp.json(), None
+    except Exception as exc:
+        return None, f"Connection error contacting Google OAuth: {exc}"
+
+
+def authenticate_google_user(google_info: dict, ip: str | None = None) -> tuple[User | None, str | None]:
+    email = (google_info.get("email") or "").strip()
+    if not email:
+        return None, "Google account does not provide an email address."
+
+    if settings.GOOGLE_HOSTED_DOMAIN:
+        required_suffix = f"@{settings.GOOGLE_HOSTED_DOMAIN.lower()}"
+        if not email.lower().endswith(required_suffix):
+            return None, f"Only @{settings.GOOGLE_HOSTED_DOMAIN} institutional accounts are permitted to sign in."
+
+    if email.lower() in settings.TPEMS_ADMIN_EMAILS:
+        admin_role = ensure_role("Administrator")
+        google_name = (google_info.get("name") or email.split("@")[0]).strip()
+        user = User.objects.filter(Q(email__iexact=email) | Q(username__iexact=email)).first()
+        if not user:
+            user = User.objects.create(
+                username=email,
+                full_name=google_name or "System Administrator",
+                email=email.lower(),
+                password=hash_password(secrets.token_urlsafe(16)),
+                role=admin_role,
+                is_active=True,
+                is_staff=True,
+                account_locked=False,
+            )
+        else:
+            user.role = admin_role
+            user.is_active = True
+            user.is_staff = True
+            user.account_locked = False
+            if google_name and (not user.full_name or user.full_name == user.username):
+                user.full_name = google_name
+        user.failed_attempts = 0
+        user.last_login = utc_now()
+        user.save()
+        record_login(user, user.username, "Administrator", "success:google-oauth-admin", ip)
+        return user, None
+
+    user = User.objects.select_related("role", "student").filter(
+        Q(email__iexact=email) | Q(username__iexact=email)
+    ).first()
+    if not user:
+        enrollment_no = parse_enrollment_from_email(email)
+        if enrollment_no or ".gvp@" in email.lower():
+            return None, "FIRST_TIME_STUDENT_SETUP"
+        return None, "FIRST_TIME_FACULTY_SETUP"
+
+    role_name = user.role.name if user.role else None
+    if not user.is_active:
+        record_login(user, email, role_name, "failed:account-inactive", ip)
+        return None, "Your account has been deactivated. Please contact the administrator."
+    if user.account_locked:
+        record_login(user, email, role_name, "failed:account-locked", ip)
+        return None, "Your account is locked due to too many failed attempts. Please contact the administrator."
+    if role_name == "Student" and not hasattr(user, "student"):
+        return None, "NEEDS_STUDENT_PROFILE"
+
+    google_name = (google_info.get("name") or "").strip()
+    if google_name and (not user.full_name or user.full_name == user.username):
+        user.full_name = google_name
+    user.failed_attempts = 0
+    user.last_login = utc_now()
+    user.save()
+    record_login(user, user.username, role_name, "success:google-oauth", ip)
+    return user, None
+
+
+def register_google_student(
+    google_info: dict,
+    program_id: int,
+    semester: int,
+    full_name: str | None = None,
+    ip: str | None = None,
+) -> tuple[User | None, str | None]:
+    email = (google_info.get("email") or "").strip()
+    if not email:
+        return None, "Google account does not provide an email address."
+    enrollment_no = parse_enrollment_from_email(email) or email.split("@")[0].split(".gvp")[0]
+    if not enrollment_no:
+        return None, "Unable to determine enrollment number from email address."
+    program = Program.objects.filter(id=program_id).first()
+    if not program:
+        return None, "Selected Programme does not exist."
+    if semester < 1 or semester > program.total_semesters:
+        return None, f"Semester must be between 1 and {program.total_semesters} for {program.code}."
+
+    student_role = ensure_role("Student")
+    name = (full_name or google_info.get("name") or enrollment_no).strip()
+
+    with transaction.atomic():
+        user = User.objects.filter(Q(email__iexact=email) | Q(username__iexact=enrollment_no)).first()
+        if not user:
+            user = User.objects.create(
+                username=enrollment_no,
+                full_name=name,
+                email=email.lower(),
+                password=hash_password(secrets.token_urlsafe(16)),
+                role=student_role,
+                is_active=True,
+            )
+        else:
+            user.full_name = name
+            user.role = student_role
+            user.is_active = True
+
+        student = Student.objects.filter(user=user).first()
+        if not student:
+            existing_enr = Student.objects.filter(enrollment_no=enrollment_no).first()
+            if existing_enr and existing_enr.user_id != user.id:
+                return None, f"Enrollment number '{enrollment_no}' is already linked to another account."
+            Student.objects.create(
+                user=user,
+                enrollment_no=enrollment_no,
+                semester=semester,
+                program=program.code,
+                program_ref=program,
+            )
+        else:
+            student.semester = semester
+            student.program = program.code
+            student.program_ref = program
+            student.save()
+
+        user.failed_attempts = 0
+        user.account_locked = False
+        user.last_login = utc_now()
+        user.save()
+        record_login(user, user.username, "Student", "success:google-oauth-onboarding", ip)
+    return user, None
+
+
+def register_google_faculty(google_info: dict, ip: str | None = None) -> tuple[User | None, str | None]:
+    email = (google_info.get("email") or "").strip()
+    if not email:
+        return None, "Google account does not provide an email address."
+    if parse_enrollment_from_email(email) or ".gvp@" in email.lower():
+        return None, "Student emails must go through the student onboarding flow."
+
+    existing = User.objects.select_related("role").filter(email__iexact=email).first()
+    if existing:
+        existing.failed_attempts = 0
+        existing.last_login = utc_now()
+        existing.save(update_fields=["failed_attempts", "last_login"])
+        record_login(existing, existing.username, existing.role.name if existing.role else None, "success:google-oauth", ip)
+        return existing, None
+
+    faculty_role = ensure_role("Faculty")
+    google_name = (google_info.get("name") or email.split("@")[0]).strip()
+    user = User.objects.create(
+        username=email,
+        full_name=google_name,
+        email=email.lower(),
+        password=hash_password(secrets.token_urlsafe(16)),
+        role=faculty_role,
+        is_active=True,
+        last_login=utc_now(),
+    )
+    record_login(user, user.username, "Faculty", "success:google-oauth-faculty-auto-register", ip)
+    return user, None
