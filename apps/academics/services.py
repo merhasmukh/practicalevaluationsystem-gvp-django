@@ -43,6 +43,26 @@ def faculty_subject_ids(faculty: User | int) -> set[int]:
     return set(FacultySubject.objects.filter(faculty_id=faculty_id).values_list("subject_id", flat=True))
 
 
+def external_examiner_subjects(examiner: User | int) -> tuple[list[Subject], bool]:
+    """Return (subjects, is_assigned_scoped) for an External Examiner.
+
+    If Admin assigned subjects to this examiner, scope to those; otherwise
+    allow read-only browsing across all subjects.
+    """
+    assigned = subjects_for_faculty(examiner)
+    if assigned:
+        return assigned, True
+    all_subjects = list(Subject.objects.select_related("department", "program").order_by("code"))
+    return all_subjects, False
+
+
+def external_examiner_subject_ids(examiner: User | int) -> tuple[set[int], bool]:
+    assigned = faculty_subject_ids(examiner)
+    if assigned:
+        return assigned, True
+    return set(Subject.objects.values_list("id", flat=True)), False
+
+
 @transaction.atomic
 def assign_faculty_subjects(faculty: User | int, subject_ids: list[int], actor: User | int) -> None:
     faculty_id = faculty.id if hasattr(faculty, "id") else faculty
@@ -219,7 +239,7 @@ def delete_practical(practical_id: int, actor: User | int) -> None:
 @transaction.atomic
 def assign_practical(practical: Practical, actor: User | int, student_ids: list[int] | None = None) -> int:
     actor_id = actor.id if hasattr(actor, "id") else actor
-    qs = Student.objects.all()
+    qs = Student.objects.filter(user__is_active=True)
     if student_ids is not None:
         qs = qs.filter(id__in=student_ids)
     students = list(qs)
@@ -374,6 +394,95 @@ def delete_user(user_id: int, actor: User | int) -> None:
     user.delete()
 
 
+@transaction.atomic
+def set_user_active_status(user_id: int, is_active: bool, actor: User | int) -> User:
+    actor_id = actor.id if hasattr(actor, "id") else actor
+    if int(user_id) == int(actor_id) and not is_active:
+        raise ValueError("You cannot deactivate your own account.")
+    user = User.objects.filter(id=user_id).first()
+    if not user:
+        raise ValueError("User not found.")
+    user.is_active = bool(is_active)
+    user.save(update_fields=["is_active"])
+    action = "ACTIVATE_USER" if user.is_active else "DEACTIVATE_USER"
+    audit(actor_id or None, action, "User", user.id, user.username)
+    return user
+
+
+@transaction.atomic
+def bulk_set_students_active_status(user_ids: list[int], is_active: bool, actor: User | int) -> int:
+    actor_id = actor.id if hasattr(actor, "id") else actor
+    cleaned_ids = list(dict.fromkeys(int(uid) for uid in user_ids))
+    if not cleaned_ids:
+        raise ValueError("Select at least one student.")
+    if not is_active and actor_id in cleaned_ids:
+        raise ValueError("You cannot deactivate your own account.")
+    qs = User.objects.filter(id__in=cleaned_ids, student__isnull=False)
+    updated = qs.update(is_active=bool(is_active))
+    action = "BULK_ACTIVATE_STUDENTS" if is_active else "BULK_DEACTIVATE_STUDENTS"
+    audit(actor_id or None, action, "User", None, f"count={updated}, ids={cleaned_ids}")
+    return updated
+
+
+@transaction.atomic
+def promote_students_semester(
+    program_id: int,
+    from_semester: int,
+    actor: User | int,
+    student_ids: list[int] | None = None,
+) -> dict[str, int]:
+    actor_id = actor.id if hasattr(actor, "id") else actor
+    program = Program.objects.filter(id=program_id).first()
+    if not program:
+        raise ValueError("Programme not found.")
+    from_semester = int(from_semester)
+    if from_semester < 1 or from_semester > program.total_semesters:
+        raise ValueError(f"Semester must be between 1 and {program.total_semesters} for {program.code}.")
+
+    qs = Student.objects.select_related("user").filter(
+        Q(program_ref_id=program.id) | (Q(program_ref__isnull=True) & Q(program=program.code)),
+        semester=from_semester,
+        user__is_active=True,
+    )
+    if student_ids is not None:
+        cleaned = [int(sid) for sid in student_ids]
+        if not cleaned:
+            raise ValueError("Select at least one student to promote.")
+        qs = qs.filter(id__in=cleaned)
+
+    students = list(qs)
+    if not students:
+        raise ValueError(f"No active students found in {program.code} Semester {from_semester}.")
+
+    if from_semester < program.total_semesters:
+        next_sem = from_semester + 1
+        stu_pks = [s.id for s in students]
+        Student.objects.filter(id__in=stu_pks).update(
+            semester=next_sem,
+            program=program.code,
+            program_ref=program,
+        )
+        audit(
+            actor_id or None,
+            "PROMOTE_SEMESTER",
+            "Program",
+            program.id,
+            f"{program.code}: Sem {from_semester} -> Sem {next_sem} ({len(stu_pks)} students)",
+        )
+        return {"promoted": len(stu_pks), "graduated_deactivated": 0, "to_semester": next_sem}
+
+    user_pks = [s.user_id for s in students]
+    User.objects.filter(id__in=user_pks).update(is_active=False)
+    audit(
+        actor_id or None,
+        "GRADUATE_DEACTIVATE_STUDENTS",
+        "Program",
+        program.id,
+        f"{program.code}: Sem {from_semester} graduated/deactivated ({len(user_pks)} students)",
+    )
+    return {"promoted": 0, "graduated_deactivated": len(user_pks), "to_semester": from_semester}
+
+
 # ── Progress Queries (Aggregated, Zero N+1) ──────────────────────────────────
 
 def get_student_subject_progress(subject_id: int, student_id: int | None = None) -> list[dict]:
@@ -382,7 +491,10 @@ def get_student_subject_progress(subject_id: int, student_id: int | None = None)
     if total == 0:
         return []
 
-    qs = Assignment.objects.filter(practical__subject_id=subject_id).select_related(
+    qs = Assignment.objects.filter(
+        practical__subject_id=subject_id,
+        student__user__is_active=True,
+    ).select_related(
         "student", "student__user", "submission", "submission__evaluation"
     )
     if student_id:
@@ -946,3 +1058,18 @@ def import_practicals_from_dataframe(rows: pd.DataFrame, actor: User | int, facu
         audit(actor_id, "BULK_IMPORT_PRACTICALS", "Practical", p.id, f"{subject_code}:{title}")
         summary["imported"] += 1
     return summary
+
+
+@transaction.atomic
+def unlock_user_account(user_id: int, actor: User | int | None = None) -> User:
+    """Clear lockout flags and failed-attempt counters for a locked user account."""
+    target = User.objects.select_related("role").filter(id=user_id).first()
+    if not target:
+        raise ValueError("User not found.")
+    actor_id = actor.id if hasattr(actor, "id") else actor
+    target.account_locked = False
+    target.failed_attempts = 0
+    target.save(update_fields=["account_locked", "failed_attempts"])
+    audit(actor_id, "UNLOCK_ACCOUNT", "User", target.id, target.username)
+    return target
+

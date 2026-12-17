@@ -39,6 +39,15 @@ def get_active_view(request) -> str:
     return role_name
 
 
+def is_external_examiner(user) -> bool:
+    return bool(
+        user
+        and getattr(user, "is_authenticated", False)
+        and getattr(user, "role", None)
+        and user.role.name == "External Examiner"
+    )
+
+
 def role_required(*allowed_roles: str):
     """Decorator checking user.role.name (or Administrator active view)."""
     def decorator(view_func):

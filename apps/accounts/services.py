@@ -14,9 +14,11 @@ from django.core.mail import send_mail
 from django.db import transaction
 from django.db.models import Q
 
+from pathlib import Path
+
 from apps.academics.models import Program
 from apps.accounts.models import LoginLog, PasswordReset, Role, Student, User
-from apps.core.models import utc_now
+from apps.core.models import audit, utc_now
 
 MAX_FAILED_ATTEMPTS = 5
 RESET_TOKEN_TTL_MINUTES = 30
@@ -144,7 +146,7 @@ def create_password_reset(user: User) -> tuple[PasswordReset, str]:
 
 def verify_password_reset(token: str) -> User | None:
     pr = PasswordReset.objects.select_related("user").filter(token=_hash_token(token), used=False).first()
-    if not pr or pr.expires_at < utc_now():
+    if not pr or pr.expires_at < utc_now() or not pr.user.is_active:
         return None
     return pr.user
 
@@ -156,6 +158,8 @@ def consume_password_reset(token: str, new_password: str) -> tuple[bool, str]:
     if not pr or pr.expires_at < utc_now():
         return False, "Reset link is invalid or expired."
     user = pr.user
+    if not user.is_active:
+        return False, "Your account has been deactivated. Please contact the administrator."
     user.password = hash_password(new_password)
     user.failed_attempts = 0
     user.account_locked = False
@@ -234,11 +238,20 @@ def register_student(
     if semester < 1 or semester > program.total_semesters:
         return None, f"Semester must be between 1 and {program.total_semesters} for {program.code}."
 
-    if User.objects.filter(email__iexact=email).exists():
+    existing_by_email = User.objects.filter(email__iexact=email).first()
+    if existing_by_email:
+        if not existing_by_email.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         return None, "An account with this email address already exists. Please sign in instead."
-    if User.objects.filter(username=enrollment_no).exists():
+    existing_by_username = User.objects.filter(username=enrollment_no).first()
+    if existing_by_username:
+        if not existing_by_username.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         return None, f"An account with enrollment number '{enrollment_no}' already exists. Please sign in instead."
-    if Student.objects.filter(enrollment_no=enrollment_no).exists():
+    existing_stu = Student.objects.select_related("user").filter(enrollment_no=enrollment_no).first()
+    if existing_stu:
+        if existing_stu.user and not existing_stu.user.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         return None, f"Enrollment number '{enrollment_no}' is already registered."
 
     with transaction.atomic():
@@ -422,9 +435,10 @@ def register_google_student(
                 is_active=True,
             )
         else:
+            if not user.is_active:
+                return None, "Your account has been deactivated. Please contact the administrator."
             user.full_name = name
             user.role = student_role
-            user.is_active = True
 
         student = Student.objects.filter(user=user).first()
         if not student:
@@ -461,6 +475,8 @@ def register_google_faculty(google_info: dict, ip: str | None = None) -> tuple[U
 
     existing = User.objects.select_related("role").filter(email__iexact=email).first()
     if existing:
+        if not existing.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         existing.failed_attempts = 0
         existing.last_login = utc_now()
         existing.save(update_fields=["failed_attempts", "last_login"])
@@ -480,3 +496,49 @@ def register_google_faculty(google_info: dict, ip: str | None = None) -> tuple[U
     )
     record_login(user, user.username, "Faculty", "success:google-oauth-faculty-auto-register", ip)
     return user, None
+
+
+ALLOWED_SIGNATURE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+@transaction.atomic
+def change_user_password(
+    user: User,
+    current_password: str,
+    new_password: str,
+    confirm_password: str,
+) -> tuple[bool, str]:
+    """Verify current password, validate new password, update hash, and audit."""
+    if not verify_password(current_password, user.password):
+        return False, "Current password is incorrect."
+    if not new_password or len(new_password) < MIN_PASSWORD_LENGTH:
+        return False, f"New password must be at least {MIN_PASSWORD_LENGTH} characters long."
+    if new_password != confirm_password:
+        return False, "New passwords do not match."
+    user.password = hash_password(new_password)
+    user.save(update_fields=["password"])
+    audit(user, "CHANGE_PASSWORD", "User", user.id, user.username)
+    return True, "Your password has been updated."
+
+
+@transaction.atomic
+def update_user_signature(user: User, sig_file=None, remove: bool = False) -> tuple[bool, str]:
+    """Upload or remove the evaluator's default profile digital signature."""
+    if remove:
+        if user.signature_image:
+            user.signature_image.delete(save=False)
+            user.signature_image = None
+            user.save(update_fields=["signature_image"])
+        audit(user, "REMOVE_SIGNATURE", "User", user.id, user.username)
+        return True, "Profile signature removed."
+    if not sig_file:
+        return False, "Choose a signature image file (PNG, JPG, JPEG, or WEBP)."
+    ext = Path(getattr(sig_file, "name", "") or "").suffix.lower()
+    if ext not in ALLOWED_SIGNATURE_EXTS:
+        return False, "Signature file must be PNG, JPG, JPEG, or WEBP."
+    if user.signature_image:
+        user.signature_image.delete(save=False)
+    user.signature_image = sig_file
+    user.save(update_fields=["signature_image"])
+    audit(user, "UPDATE_SIGNATURE", "User", user.id, user.username)
+    return True, "Profile signature updated."

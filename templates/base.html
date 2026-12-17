@@ -36,6 +36,8 @@
           <div class="sidebar-caption">Manages master data, faculty, and users.</div>
         {% elif tpems_active_view == "Faculty" %}
           <div class="sidebar-caption">Works within the subjects assigned to you.</div>
+        {% elif tpems_active_view == "External Examiner" %}
+          <div class="sidebar-caption">Read-only viva, AI question, and marks review.</div>
         {% endif %}
 
         <nav class="sidebar-nav">
@@ -48,9 +50,13 @@
               <a href="{% url 'academics:faculty_workspace' %}" class="nav-link {% if 'faculty' in request.resolver_match.url_name or 'evaluate' in request.resolver_match.url_name %}active{% endif %}">📚 My subjects</a>
             {% endif %}
           {% endif %}
+          {% if tpems_role == "External Examiner" %}
+            <a href="{% url 'academics:examiner_workspace' %}" class="nav-link {% if request.resolver_match.url_name == 'examiner_workspace' %}active{% endif %}">🎓 Viva workspace</a>
+          {% endif %}
           {% if tpems_role == "Student" %}
             <a href="{% url 'evaluations:student_practicals' %}" class="nav-link {% if request.resolver_match.url_name == 'student_practicals' %}active{% endif %}">💻 Practicals</a>
           {% endif %}
+          <a href="{% url 'accounts:profile' %}" class="nav-link {% if request.resolver_match.url_name == 'profile' %}active{% endif %}">👤 Profile &amp; Password</a>
         </nav>
 
         <form method="post" action="{% url 'accounts:logout' %}">

@@ -291,7 +291,7 @@
             <select name="submission_id" onchange="this.form.submit()">
               {% for sub in submissions %}
                 <option value="{{ sub.id }}" {% if selected_submission.id == sub.id %}selected{% endif %}>
-                  {{ sub.assignment.practical.subject.code }} · P{{ sub.assignment.practical.practical_number }} · {{ sub.assignment.student.enrollment_no }}
+                  {{ sub.assignment.practical.subject.code }} · P{{ sub.assignment.practical.practical_number }} · {{ sub.assignment.student.enrollment_no }}{% if sub.id in duplicate_submission_ids %} [⚠️ Duplicate URL]{% endif %}
                 </option>
               {% endfor %}
             </select>
@@ -329,6 +329,15 @@
         {% if selected_submission.is_late %}
           <div class="alert alert-warning">
             ⏰ <strong>Late submission</strong> — this practical was submitted after the deadline. Grade <strong>A</strong> is not available.
+          </div>
+        {% endif %}
+
+        {% if duplicate_peers %}
+          <div class="alert alert-warning">
+            ⚠️ <strong>Duplicate GitHub URL Detected:</strong> The same link was also submitted for this practical by:
+            {% for peer in duplicate_peers %}
+              <strong>{{ peer.enrollment_no }}</strong> ({{ peer.full_name }}){% if not forloop.last %}, {% endif %}
+            {% endfor %}.
           </div>
         {% endif %}
 
@@ -472,6 +481,9 @@
             <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
               <strong>{{ a.practical.practical_code|default:"P" }}{% if not a.practical.practical_code %}{{ a.practical.practical_number }}{% endif %} · {{ a.practical.title }}</strong>
               <span>
+                {% if a.submission and a.submission.id in drill_duplicate_ids %}
+                  <span class="badge badge-late">⚠️ Duplicate URL</span>
+                {% endif %}
                 {% if a.submission and a.submission.evaluation and a.submission.evaluation.published %}
                   ✅ Grade: <strong>{{ a.submission.evaluation.grade }}</strong> · {{ a.submission.evaluation.remarks|truncatechars:60 }}
                 {% elif a.submission %}

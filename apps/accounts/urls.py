@@ -13,4 +13,5 @@ urlpatterns = [
     path("google/onboarding/", views.google_onboarding_view, name="google_onboarding"),
     path("password-reset/", views.password_reset_request_view, name="password_reset_request"),
     path("password-reset/<str:token>/", views.password_reset_confirm_view, name="password_reset_confirm"),
+    path("profile/", views.profile_view, name="profile"),
 ]

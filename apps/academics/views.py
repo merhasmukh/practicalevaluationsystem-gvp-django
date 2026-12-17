@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import csv
 import re
 from datetime import date
 
 import pandas as pd
 from django.contrib import messages
+from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.db.models import Count, Q
-from django.http import HttpResponse
+from django.http import HttpResponse, HttpResponseForbidden
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.http import urlencode
 from django.views.decorators.http import require_POST
 
 from apps.academics.models import Assignment, Department, FacultySubject, Practical, Program, Subject
@@ -20,6 +23,7 @@ from apps.academics.services import (
     build_practical_import_template,
     build_subject_import_template,
     bulk_assign_subjects_to_program,
+    bulk_set_students_active_status,
     create_practical,
     create_program,
     delete_department,
@@ -27,26 +31,32 @@ from apps.academics.services import (
     delete_program,
     delete_subject,
     delete_user,
+    external_examiner_subjects,
     faculty_practicals,
     faculty_subject_ids,
     get_student_subject_progress,
     import_bulk_users_from_dataframe,
     import_practicals_from_dataframe,
     import_subjects_from_dataframe,
+    promote_students_semester,
+    set_user_active_status,
     subjects_for_faculty,
+    unlock_user_account,
     update_practical,
     update_program,
     validate_bulk_user_import,
     validate_practical_import,
     validate_subject_import,
 )
-from apps.accounts.models import Permission, Role, RolePermission, Student, User
+from apps.accounts.models import LoginLog, Permission, Role, RolePermission, Student, User
 from apps.accounts.services import hash_password
-from apps.core.models import audit
-from apps.core.rbac import permission_required
+from apps.core.models import AuditLog, audit
+from apps.core.rbac import is_external_examiner, permission_required
 from apps.evaluations.models import Evaluation, SubjectHeaderConfig, Submission
 from apps.evaluations.services import (
+    duplicate_submissions_map,
     get_or_create_subject_header_config,
+    submissions_for_examiner,
     submissions_for_faculty,
     update_subject_header_config,
 )
@@ -56,6 +66,52 @@ def _parse_date(val: str | None) -> date | None:
     if not val:
         return None
     return date.fromisoformat(val.strip()[:10])
+
+
+def _safe_csv_cell(value) -> str:
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def _filtered_audit_logs(request):
+    actor_id = request.GET.get("audit_actor", "").strip()
+    action = request.GET.get("audit_action", "").strip()
+    q = request.GET.get("audit_q", "").strip()
+    qs = AuditLog.objects.select_related("actor", "actor__role").order_by("-created_at", "-id")
+    if actor_id.isdigit():
+        qs = qs.filter(actor_id=int(actor_id))
+    else:
+        actor_id = ""
+    if action:
+        qs = qs.filter(action=action)
+    if q:
+        qs = qs.filter(
+            Q(entity__icontains=q)
+            | Q(details__icontains=q)
+            | Q(action__icontains=q)
+            | Q(actor__username__icontains=q)
+            | Q(actor__full_name__icontains=q)
+        )
+    return qs, {"audit_actor": actor_id, "audit_action": action, "audit_q": q}
+
+
+def _filtered_login_logs(request):
+    user_q = request.GET.get("login_user", "").strip()
+    status = request.GET.get("login_status", "").strip()
+    qs = LoginLog.objects.select_related("user").order_by("-login_time", "-id")
+    if status:
+        qs = qs.filter(status=status)
+    if user_q:
+        qs = qs.filter(
+            Q(username__icontains=user_q)
+            | Q(ip_address__icontains=user_q)
+            | Q(browser__icontains=user_q)
+            | Q(os__icontains=user_q)
+            | Q(user__full_name__icontains=user_q)
+        )
+    return qs, {"login_user": user_q, "login_status": status}
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -94,7 +150,7 @@ def admin_workspace(request):
         faculty_users = list(
             User.objects.select_related("role")
             .prefetch_related("faculty_subjects__subject")
-            .filter(role__name__in=["Faculty", "Administrator"])
+            .filter(role__name__in=["Faculty", "External Examiner", "Administrator"])
             .order_by("full_name")
         )
         ctx["faculty_users"] = faculty_users
@@ -107,12 +163,49 @@ def admin_workspace(request):
         ctx["roles"] = list(Role.objects.order_by("name"))
         ctx["programs"] = list(Program.objects.order_by("code"))
         prog_filter_id = request.GET.get("program_id")
+        status_filter = request.GET.get("status", "active")
+        if status_filter not in {"active", "inactive", "all"}:
+            status_filter = "active"
         students_qs = Student.objects.select_related("user", "program_ref").order_by("semester", "enrollment_no")
         if prog_filter_id:
             students_qs = students_qs.filter(program_ref_id=prog_filter_id)
+        if status_filter == "active":
+            students_qs = students_qs.filter(user__is_active=True)
+        elif status_filter == "inactive":
+            students_qs = students_qs.filter(user__is_active=False)
         ctx["students"] = list(students_qs)
         ctx["selected_program_id"] = int(prog_filter_id) if prog_filter_id else None
-        ctx["all_users"] = list(User.objects.select_related("role", "student", "student__program_ref").order_by("username"))
+        ctx["status_filter"] = status_filter
+        all_users_qs = User.objects.select_related("role", "student", "student__program_ref").order_by("username")
+        if status_filter == "active":
+            all_users_qs = all_users_qs.filter(is_active=True)
+        elif status_filter == "inactive":
+            all_users_qs = all_users_qs.filter(is_active=False)
+        ctx["all_users"] = list(all_users_qs)
+
+        # Semester promotion preview context
+        programs_list = ctx["programs"]
+        promo_prog_id = request.GET.get("promo_program_id") or (programs_list[0].id if programs_list else None)
+        promo_program = next((p for p in programs_list if str(p.id) == str(promo_prog_id)), programs_list[0] if programs_list else None)
+        promo_sem = int(request.GET.get("promo_semester") or 1)
+        if promo_program and promo_sem > promo_program.total_semesters:
+            promo_sem = promo_program.total_semesters
+        promo_students = []
+        if promo_program:
+            promo_students = list(
+                Student.objects.select_related("user")
+                .filter(
+                    Q(program_ref_id=promo_program.id) | (Q(program_ref__isnull=True) & Q(program=promo_program.code)),
+                    semester=promo_sem,
+                    user__is_active=True,
+                )
+                .order_by("enrollment_no")
+            )
+        ctx["promo_program"] = promo_program
+        ctx["promo_semester"] = promo_sem
+        ctx["promo_semesters"] = list(range(1, promo_program.total_semesters + 1)) if promo_program else []
+        ctx["promo_students"] = promo_students
+        ctx["promo_is_final"] = bool(promo_program and promo_sem >= promo_program.total_semesters)
 
     elif tab == "import":
         ctx["import_type"] = request.GET.get("import_type", "student")
@@ -125,6 +218,25 @@ def admin_workspace(request):
     elif tab == "permissions":
         ctx["permissions"] = list(Permission.objects.order_by("code"))
         ctx["roles"] = list(Role.objects.prefetch_related("role_permissions__permission").order_by("name"))
+
+    elif tab == "security":
+        audit_qs, audit_filters = _filtered_audit_logs(request)
+        login_qs, login_filters = _filtered_login_logs(request)
+        audit_actor_ids = AuditLog.objects.exclude(actor_id__isnull=True).values_list("actor_id", flat=True).distinct()
+        ctx["locked_users"] = list(User.objects.select_related("role").filter(account_locked=True).order_by("username"))
+        ctx["audit_actors"] = list(User.objects.filter(id__in=audit_actor_ids).order_by("username"))
+        ctx["audit_actions"] = list(AuditLog.objects.values_list("action", flat=True).distinct().order_by("action"))
+        ctx["login_statuses"] = list(LoginLog.objects.values_list("status", flat=True).distinct().order_by("status"))
+        ctx["audit_filters"] = audit_filters
+        ctx["login_filters"] = login_filters
+        ctx["audit_filter_qs"] = urlencode({k: v for k, v in audit_filters.items() if v})
+        ctx["login_filter_qs"] = urlencode({k: v for k, v in login_filters.items() if v})
+        ctx["security_filter_qs"] = urlencode({
+            **{k: v for k, v in audit_filters.items() if v},
+            **{k: v for k, v in login_filters.items() if v},
+        })
+        ctx["audit_page_obj"] = Paginator(audit_qs, 50).get_page(request.GET.get("audit_page"))
+        ctx["login_page_obj"] = Paginator(login_qs, 50).get_page(request.GET.get("login_page"))
 
     return render(request, "administration/workspace.html", ctx)
 
@@ -389,6 +501,73 @@ def admin_user_action(request):
 
 @permission_required("admin.access")
 @require_POST
+def admin_toggle_user_active(request, user_id: int):
+    target_state = request.POST.get("is_active") == "1"
+    prog_id = request.POST.get("program_id", "")
+    status_filter = request.POST.get("status", "active")
+    try:
+        updated = set_user_active_status(user_id=user_id, is_active=target_state, actor=request.user)
+        state_word = "activated" if updated.is_active else "deactivated"
+        messages.success(request, f"Account '{updated.username}' {state_word}.")
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    redirect_url = f"{reverse('academics:admin_workspace')}?tab=users&status={status_filter}"
+    if prog_id:
+        redirect_url += f"&program_id={prog_id}"
+    return redirect(redirect_url)
+
+
+@permission_required("admin.access")
+@require_POST
+def admin_bulk_toggle_students_active(request):
+    user_ids = [int(x) for x in request.POST.getlist("user_ids")]
+    is_active = request.POST.get("bulk_action") == "activate"
+    prog_id = request.POST.get("program_id", "")
+    status_filter = request.POST.get("status", "active")
+    try:
+        count = bulk_set_students_active_status(user_ids=user_ids, is_active=is_active, actor=request.user)
+        verb = "activated" if is_active else "deactivated"
+        messages.success(request, f"{count} student account(s) {verb}.")
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    redirect_url = f"{reverse('academics:admin_workspace')}?tab=users&status={status_filter}"
+    if prog_id:
+        redirect_url += f"&program_id={prog_id}"
+    return redirect(redirect_url)
+
+
+@permission_required("admin.access")
+@require_POST
+def admin_promote_students(request):
+    prog_id = int(request.POST.get("promo_program_id") or 0)
+    from_sem = int(request.POST.get("promo_semester") or 1)
+    student_ids = [int(x) for x in request.POST.getlist("student_ids")]
+    try:
+        res = promote_students_semester(
+            program_id=prog_id,
+            from_semester=from_sem,
+            actor=request.user,
+            student_ids=student_ids,
+        )
+        if res["graduated_deactivated"]:
+            messages.success(
+                request,
+                f"Graduated & deactivated {res['graduated_deactivated']} final-semester student(s) (Sem {from_sem}).",
+            )
+        else:
+            messages.success(
+                request,
+                f"Promoted {res['promoted']} student(s) from Semester {from_sem} to Semester {res['to_semester']}.",
+            )
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    return redirect(
+        f"{reverse('academics:admin_workspace')}?tab=users&promo_program_id={prog_id}&promo_semester={from_sem}"
+    )
+
+
+@permission_required("admin.access")
+@require_POST
 def admin_bulk_user_import(request):
     import_type = request.POST.get("import_type", "student")
     uploaded = request.FILES.get("excel_file")
@@ -443,12 +622,68 @@ def admin_permission_action(request):
     return redirect(f"{reverse('academics:admin_workspace')}?tab=permissions")
 
 
+@permission_required("admin.access")
+@require_POST
+def admin_unlock_user_account(request, user_id: int):
+    try:
+        updated = unlock_user_account(user_id=user_id, actor=request.user)
+        messages.success(request, f"Account '{updated.username}' unlocked.")
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    return redirect(f"{reverse('academics:admin_workspace')}?tab=security")
+
+
+@permission_required("admin.access")
+def admin_export_audit_logs_csv(request):
+    qs, _ = _filtered_audit_logs(request)
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = 'attachment; filename="audit_logs.csv"'
+    writer = csv.writer(response)
+    writer.writerow(["Timestamp", "Actor Username", "Actor Name", "Role", "Action", "Entity", "Entity ID", "Details"])
+    for log in qs.iterator(chunk_size=1000):
+        writer.writerow([
+            log.created_at.isoformat() if log.created_at else "",
+            _safe_csv_cell(log.actor.username if log.actor else ""),
+            _safe_csv_cell(log.actor.full_name if log.actor else ""),
+            _safe_csv_cell(log.actor.role.name if log.actor and log.actor.role else ""),
+            _safe_csv_cell(log.action),
+            _safe_csv_cell(log.entity),
+            log.entity_id or "",
+            _safe_csv_cell(log.details),
+        ])
+    return response
+
+
+@permission_required("admin.access")
+def admin_export_login_logs_csv(request):
+    qs, _ = _filtered_login_logs(request)
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = 'attachment; filename="login_logs.csv"'
+    writer = csv.writer(response)
+    writer.writerow(["Login Time", "Logout Time", "Username", "Full Name", "Role", "Status", "IP Address", "Browser", "OS"])
+    for log in qs.iterator(chunk_size=1000):
+        writer.writerow([
+            log.login_time.isoformat() if log.login_time else "",
+            log.logout_time.isoformat() if log.logout_time else "",
+            _safe_csv_cell(log.username),
+            _safe_csv_cell(log.user.full_name if log.user else ""),
+            _safe_csv_cell(log.role),
+            _safe_csv_cell(log.status),
+            _safe_csv_cell(log.ip_address),
+            _safe_csv_cell(log.browser),
+            _safe_csv_cell(log.os),
+        ])
+    return response
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # FACULTY WORKSPACE
 # ═════════════════════════════════════════════════════════════════════════════
 
 @permission_required("faculty.access")
 def faculty_workspace(request):
+    if is_external_examiner(request.user):
+        return redirect("academics:examiner_workspace")
     subjects = subjects_for_faculty(request.user)
     if not subjects:
         return render(request, "faculty/workspace.html", {"subjects": [], "tab": "create"})
@@ -460,6 +695,7 @@ def faculty_workspace(request):
     sub_qs = Submission.objects.filter(
         assignment__practical__subject_id__in=subj_ids,
         assignment__status__in=["Submitted", "Late"],
+        assignment__student__user__is_active=True,
     )
     sub_count = sub_qs.count()
     pending_eval_count = sub_qs.filter(evaluation__isnull=True).count()
@@ -506,6 +742,7 @@ def faculty_workspace(request):
             .filter(
                 Q(program_ref_id=prog_id) | (Q(program_ref__isnull=True) & Q(program=prog_code)),
                 semester=sem_val,
+                user__is_active=True,
             )
             .order_by("enrollment_no")
         )
@@ -513,7 +750,10 @@ def faculty_workspace(request):
         if selected_practical:
             assigned_map = {
                 a.student_id: a
-                for a in Assignment.objects.select_related("student__user").filter(practical=selected_practical)
+                for a in Assignment.objects.select_related("student__user").filter(
+                    practical=selected_practical,
+                    student__user__is_active=True,
+                )
             }
         unassigned = [s for s in cohort_students if s.id not in assigned_map]
         already_assigned = [assigned_map[s.id] for s in cohort_students if s.id in assigned_map]
@@ -538,10 +778,15 @@ def faculty_workspace(request):
             if submissions
             else None
         )
+        dup_map = duplicate_submissions_map([s.assignment.practical_id for s in submissions])
+        duplicate_submission_ids = set(dup_map.keys())
+        duplicate_peers = dup_map.get(selected_submission.id, []) if selected_submission else []
         ctx.update({
             "subj_filter": subj_filter,
             "submissions": submissions,
             "selected_submission": selected_submission,
+            "duplicate_submission_ids": duplicate_submission_ids,
+            "duplicate_peers": duplicate_peers,
             "available_grades": (
                 ["B", "C", "D", "E", "F"]
                 if (selected_submission and selected_submission.is_late)
@@ -571,9 +816,13 @@ def faculty_workspace(request):
         if drill_sid:
             drill_assignments = list(
                 Assignment.objects.select_related("practical", "submission", "submission__evaluation")
-                .filter(student_id=drill_sid, practical__subject_id=rpt_subj.id)
+                .filter(student_id=drill_sid, practical__subject_id=rpt_subj.id, student__user__is_active=True)
                 .order_by("practical__practical_number")
             )
+        drill_dup_ids: set[int] = set()
+        if drill_assignments:
+            p_ids = [a.practical_id for a in drill_assignments if hasattr(a, "submission") and a.submission]
+            drill_dup_ids = set(duplicate_submissions_map(p_ids).keys())
         ctx.update({
             "rpt_subj": rpt_subj,
             "progress_rows": progress_rows,
@@ -583,6 +832,7 @@ def faculty_workspace(request):
             "fully_graded": sum(1 for r in progress_rows if r["graded"] == r["total"]),
             "drill_sid": int(drill_sid) if drill_sid else None,
             "drill_assignments": drill_assignments,
+            "drill_duplicate_ids": drill_dup_ids,
         })
 
     return render(request, "faculty/workspace.html", ctx)
@@ -591,6 +841,8 @@ def faculty_workspace(request):
 @permission_required("faculty.access")
 @require_POST
 def faculty_create_practical(request):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     subj_id = int(request.POST["subject_id"])
     if subj_id not in faculty_subject_ids(request.user):
         messages.error(request, "You are not assigned to this subject.")
@@ -621,6 +873,8 @@ def faculty_create_practical(request):
 @permission_required("faculty.access")
 @require_POST
 def faculty_update_practical(request, practical_id: int):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     practical = get_object_or_404(Practical, id=practical_id)
     if practical.subject_id not in faculty_subject_ids(request.user):
         messages.error(request, "You do not have access to this practical.")
@@ -652,6 +906,8 @@ def faculty_update_practical(request, practical_id: int):
 @permission_required("faculty.access")
 @require_POST
 def faculty_delete_practical(request, practical_id: int):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     practical = get_object_or_404(Practical, id=practical_id)
     subj_id = practical.subject_id
     if subj_id not in faculty_subject_ids(request.user):
@@ -668,6 +924,8 @@ def faculty_delete_practical(request, practical_id: int):
 @permission_required("faculty.access")
 @require_POST
 def faculty_bulk_import_practicals(request):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     uploaded = request.FILES.get("excel_file")
     if not uploaded:
         messages.error(request, "Choose an Excel file to import.")
@@ -695,6 +953,8 @@ def download_practical_template(request):
 @permission_required("faculty.access")
 @require_POST
 def faculty_assign_practical(request):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     practical = get_object_or_404(Practical, id=int(request.POST["practical_id"]))
     if practical.subject_id not in faculty_subject_ids(request.user):
         messages.error(request, "You do not have access to this practical.")
@@ -712,3 +972,85 @@ def faculty_assign_practical(request):
     return redirect(
         f"{reverse('academics:faculty_workspace')}?tab=assign&subject_id={practical.subject_id}&practical_id={practical.id}"
     )
+
+
+@permission_required("faculty.access")
+def examiner_workspace(request):
+    """Read-only Viva & Marks review workspace for External Examiners (and observers)."""
+    subjects, is_assigned_scoped = external_examiner_subjects(request.user)
+    if not subjects:
+        return render(
+            request,
+            "faculty/examiner_workspace.html",
+            {"subjects": [], "tab": "viva", "is_assigned_scoped": is_assigned_scoped},
+        )
+
+    tab = request.GET.get("tab", "viva")
+    if tab not in {"viva", "marks"}:
+        tab = "viva"
+
+    subj_ids = {s.id for s in subjects}
+    raw_subj = request.GET.get("subject_id", "").strip()
+    subj_filter = int(raw_subj) if (raw_subj.isdigit() and int(raw_subj) in subj_ids) else None
+
+    all_submissions = submissions_for_examiner(subj_ids)
+    filtered_submissions = (
+        [s for s in all_submissions if s.assignment.practical.subject_id == subj_filter]
+        if subj_filter
+        else all_submissions
+    )
+    prac_count = Practical.objects.filter(subject_id__in=subj_ids).count()
+    graded_count = sum(1 for s in all_submissions if getattr(s, "evaluation", None) is not None)
+
+    ctx: dict = {
+        "subjects": subjects,
+        "is_assigned_scoped": is_assigned_scoped,
+        "tab": tab,
+        "subj_filter": subj_filter,
+        "prac_count": prac_count,
+        "sub_count": len(all_submissions),
+        "graded_count": graded_count,
+    }
+
+    if tab == "viva":
+        sel_sub_id = request.GET.get("submission_id", "").strip()
+        selected_submission = (
+            next((s for s in filtered_submissions if str(s.id) == sel_sub_id), filtered_submissions[0])
+            if filtered_submissions
+            else None
+        )
+        dup_map = duplicate_submissions_map([s.assignment.practical_id for s in filtered_submissions])
+        ctx.update({
+            "submissions": filtered_submissions,
+            "selected_submission": selected_submission,
+            "duplicate_submission_ids": set(dup_map.keys()),
+            "duplicate_peers": dup_map.get(selected_submission.id, []) if selected_submission else [],
+        })
+    else:
+        rpt_subj = next((s for s in subjects if s.id == subj_filter), subjects[0])
+        progress_rows = get_student_subject_progress(rpt_subj.id)
+        drill_sid_raw = request.GET.get("student_id", "").strip()
+        drill_sid = int(drill_sid_raw) if drill_sid_raw.isdigit() else (progress_rows[0]["student_id"] if progress_rows else None)
+        drill_assignments = []
+        drill_dup_ids: set[int] = set()
+        if drill_sid:
+            drill_assignments = list(
+                Assignment.objects.select_related("practical", "submission", "submission__evaluation")
+                .filter(student_id=drill_sid, practical__subject_id=rpt_subj.id, student__user__is_active=True)
+                .order_by("practical__practical_number")
+            )
+            p_ids = [a.practical_id for a in drill_assignments if hasattr(a, "submission") and a.submission]
+            drill_dup_ids = set(duplicate_submissions_map(p_ids).keys())
+        ctx.update({
+            "rpt_subj": rpt_subj,
+            "progress_rows": progress_rows,
+            "total_students": len(progress_rows),
+            "total_prac": progress_rows[0]["total"] if progress_rows else 0,
+            "fully_submitted": sum(1 for r in progress_rows if r["submitted"] == r["total"]),
+            "fully_graded": sum(1 for r in progress_rows if r["graded"] == r["total"]),
+            "drill_sid": drill_sid,
+            "drill_assignments": drill_assignments,
+            "drill_duplicate_ids": drill_dup_ids,
+        })
+
+    return render(request, "faculty/examiner_workspace.html", ctx)

@@ -11,7 +11,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
 
 from apps.academics.models import Assignment, Subject
-from apps.academics.services import faculty_subject_ids
+from apps.academics.services import external_examiner_subject_ids, faculty_subject_ids
 from apps.accounts.models import Student
 from apps.core.rbac import permission_required
 from apps.reports.pdf_service import generate_blank_master_pdf, generate_practical_list_pdf
@@ -27,6 +27,7 @@ def marks_queryset():
             "submission",
             "submission__evaluation",
         )
+        .filter(student__user__is_active=True)
         .order_by("student__enrollment_no", "practical__subject__code", "practical__practical_number")
     )
 
@@ -55,7 +56,9 @@ def download_master_pdf(request, subject_id: int):
     role_name = request.user.role.name if request.user.role else ""
     if role_name == "Faculty" and subject.id not in faculty_subject_ids(request.user):
         return HttpResponseForbidden("You do not have access to this subject.")
-    if role_name not in ("Administrator", "Faculty"):
+    if role_name == "External Examiner" and subject.id not in external_examiner_subject_ids(request.user)[0]:
+        return HttpResponseForbidden("You do not have access to this subject.")
+    if role_name not in ("Administrator", "Faculty", "External Examiner"):
         return HttpResponseForbidden("Access denied.")
     try:
         buf = generate_blank_master_pdf(subject.id)
@@ -69,13 +72,18 @@ def download_master_pdf(request, subject_id: int):
 @login_required
 def download_student_pdf(request, subject_id: int, student_id: int):
     subject = get_object_or_404(Subject, id=subject_id)
-    student = get_object_or_404(Student, id=student_id)
+    student = get_object_or_404(Student.objects.select_related("user"), id=student_id)
+    if not student.user.is_active:
+        return HttpResponse("Student account is deactivated.", status=400)
     role_name = request.user.role.name if request.user.role else ""
     if role_name == "Student":
         if not hasattr(request.user, "student") or request.user.student.id != student.id:
             return HttpResponseForbidden("You can only download your own PDF.")
     elif role_name == "Faculty":
         if subject.id not in faculty_subject_ids(request.user):
+            return HttpResponseForbidden("You do not have access to this subject.")
+    elif role_name == "External Examiner":
+        if subject.id not in external_examiner_subject_ids(request.user)[0]:
             return HttpResponseForbidden("You do not have access to this subject.")
     elif role_name != "Administrator":
         return HttpResponseForbidden("Access denied.")

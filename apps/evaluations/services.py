@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+import requests
 from django.db import transaction
 
 from apps.academics.models import Assignment, Subject
@@ -26,8 +28,62 @@ def github_url_type(url: str) -> str:
     return "file" if GITHUB_FILE_RE.match((url or "").strip()) else "repo"
 
 
+def normalize_github_url(url: str) -> str:
+    """Normalize owner/repo casing and trailing slash while keeping file path case."""
+    u = (url or "").strip().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    return re.sub(
+        r"^(https://(?:github\.com|raw\.githubusercontent\.com)/[^/]+/[^/]+)",
+        lambda m: m.group(1).lower(),
+        u,
+        flags=re.IGNORECASE,
+    )
+
+
+def verify_github_url_reachable(url: str, timeout: int = 5) -> tuple[bool, str | None]:
+    """Check if a GitHub repo or file URL is publicly reachable.
+
+    Raises ValueError on HTTP 401/403/404/410 or redirect to GitHub login.
+    Returns (True, warning_msg) on timeout, rate-limit (429), or 5xx network errors.
+    """
+    target = (url or "").strip()
+    blob_match = re.match(r"^https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.*)$", target)
+    if blob_match:
+        owner, repo, branch, path = blob_match.groups()
+        target = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
+
+    headers = {"User-Agent": "TPEMS-LinkChecker/1.0"}
+    try:
+        resp = requests.head(target, allow_redirects=True, timeout=timeout, headers=headers)
+        if resp.status_code == 405:
+            resp = requests.get(target, allow_redirects=True, timeout=timeout, stream=True, headers=headers)
+            resp.close()
+
+        final_url = getattr(resp, "url", "") or ""
+        if resp.status_code in (401, 403) or final_url.startswith("https://github.com/login"):
+            raise ValueError("This GitHub link appears to be private or restricted. Please make the repository public before submitting.")
+        if resp.status_code in (404, 410):
+            raise ValueError(f"GitHub repository or file not found (HTTP {resp.status_code}). Check your URL and ensure the repository is public.")
+        if resp.status_code == 429 or resp.status_code >= 500:
+            return True, f"GitHub returned HTTP {resp.status_code}; link reachability could not be verified right now."
+        if 200 <= resp.status_code < 400:
+            return True, None
+        return True, f"GitHub returned unexpected status HTTP {resp.status_code}; please double-check your link."
+    except ValueError:
+        raise
+    except requests.RequestException:
+        return True, "Could not reach GitHub right now due to a network timeout. Submission saved, but please verify your link is public."
+
+
 @transaction.atomic
-def save_submission(assignment_id: int, github_url: str, actor: User | int, **fields) -> Submission:
+def save_submission(
+    assignment_id: int,
+    github_url: str,
+    actor: User | int,
+    verify_reachable: bool = False,
+    **fields,
+) -> Submission:
     actor_id = actor.id if hasattr(actor, "id") else actor
     fields.pop("commit_hash", None)
     if not is_valid_github_url(github_url):
@@ -35,6 +91,10 @@ def save_submission(assignment_id: int, github_url: str, actor: User | int, **fi
             "Enter a valid GitHub URL (repository root or a direct file link like "
             "https://github.com/user/repo/blob/main/Solution.java)."
         )
+
+    reachability_warning = None
+    if verify_reachable:
+        _, reachability_warning = verify_github_url_reachable(github_url)
 
     assignment = (
         Assignment.objects.select_related("student", "submission", "submission__evaluation")
@@ -77,7 +137,48 @@ def save_submission(assignment_id: int, github_url: str, actor: User | int, **fi
     assignment.status = "Late" if submission.is_late else "Submitted"
     assignment.save(update_fields=["status"])
     audit(actor_id, "SUBMIT_REPOSITORY", "Assignment", assignment.id, f"[{github_url_type(cleaned_url)}] {submission.github_url}")
+    submission._reachability_warning = reachability_warning
     return submission
+
+
+def duplicate_submissions_map(practical_ids: list[int]) -> dict[int, list[dict]]:
+    """Return {submission_id: [peer_info, ...]} for submissions sharing a normalized GitHub URL in the same practical."""
+    if not practical_ids:
+        return {}
+    subs = list(
+        Submission.objects.select_related("assignment", "assignment__student", "assignment__student__user")
+        .filter(
+            assignment__practical_id__in=practical_ids,
+            assignment__student__user__is_active=True,
+        )
+    )
+    groups: dict[tuple[int, str], list[Submission]] = defaultdict(list)
+    for sub in subs:
+        norm = normalize_github_url(sub.github_url)
+        groups[(sub.assignment.practical_id, norm)].append(sub)
+
+    result: dict[int, list[dict]] = {}
+    for _, matching in groups.items():
+        if len(matching) <= 1:
+            continue
+        for sub in matching:
+            peers = [
+                {
+                    "submission_id": other.id,
+                    "enrollment_no": other.assignment.student.enrollment_no,
+                    "full_name": other.assignment.student.user.full_name,
+                    "github_url": other.github_url,
+                }
+                for other in matching
+                if other.id != sub.id
+            ]
+            if peers:
+                result[sub.id] = peers
+    return result
+
+
+def find_duplicate_url_submissions(submission: Submission) -> list[dict]:
+    return duplicate_submissions_map([submission.assignment.practical_id]).get(submission.id, [])
 
 
 @transaction.atomic
@@ -149,8 +250,39 @@ def submissions_for_faculty(faculty: User | int, subject_id: int | None = None) 
         .filter(
             assignment__practical__subject__faculty_subjects__faculty_id=faculty_id,
             assignment__status__in=["Submitted", "Late"],
+            assignment__student__user__is_active=True,
         )
         .order_by("submitted_at")
+    )
+    if subject_id:
+        qs = qs.filter(assignment__practical__subject_id=subject_id)
+    return list(qs)
+
+
+def submissions_for_examiner(subject_ids: list[int] | set[int], subject_id: int | None = None) -> list[Submission]:
+    """Read-only viva queue including submitted, late, and evaluated work for active students."""
+    if not subject_ids:
+        return []
+    qs = (
+        Submission.objects.select_related(
+            "assignment",
+            "assignment__practical",
+            "assignment__practical__subject",
+            "assignment__student",
+            "assignment__student__user",
+            "evaluation",
+            "evaluation__evaluator",
+        )
+        .filter(
+            assignment__practical__subject_id__in=subject_ids,
+            assignment__status__in=["Submitted", "Late", "Evaluated"],
+            assignment__student__user__is_active=True,
+        )
+        .order_by(
+            "assignment__practical__subject__code",
+            "assignment__practical__practical_number",
+            "assignment__student__enrollment_no",
+        )
     )
     if subject_id:
         qs = qs.filter(assignment__practical__subject_id=subject_id)

@@ -11,6 +11,7 @@
   <a href="?tab=import" class="pill-tab {% if tab == 'import' %}active{% endif %}">Import</a>
   <a href="?tab=reports" class="pill-tab {% if tab == 'reports' %}active{% endif %}">Reports</a>
   <a href="?tab=permissions" class="pill-tab {% if tab == 'permissions' %}active{% endif %}">Permissions</a>
+  <a href="?tab=security" class="pill-tab {% if tab == 'security' %}active{% endif %}">Security &amp; Audit</a>
 </div>
 
 {% if tab == "master" %}
@@ -206,7 +207,7 @@
       <h3>Edit faculty subjects &amp; status</h3>
       {% for f in faculty_users %}
         <details style="margin-bottom:0.6rem; border:1px solid var(--border); border-radius:8px; padding:0.65rem;">
-          <summary style="cursor:pointer; font-weight:600;">{{ f.full_name }} ({{ f.username }})</summary>
+          <summary style="cursor:pointer; font-weight:600;">{{ f.full_name }} ({{ f.username }}) · {{ f.role.name|default:'-' }}</summary>
           <form method="post" action="{% url 'academics:admin_faculty_action' %}" style="margin-top:0.75rem;">
             {% csrf_token %}<input type="hidden" name="action" value="update" /><input type="hidden" name="faculty_id" value="{{ f.id }}" />
             <div class="form-grid">
@@ -233,26 +234,149 @@
 {% elif tab == "users" %}
   <div class="card">
     <h3>Students by Programme &amp; Semester</h3>
-    <form method="get" style="max-width:340px; margin-bottom:1rem;">
+    <form method="get" class="form-grid" style="max-width:560px; margin-bottom:1rem;">
       <input type="hidden" name="tab" value="users" />
-      <select name="program_id" onchange="this.form.submit()">
-        <option value="">All Programmes</option>
-        {% for p in programs %}<option value="{{ p.id }}" {% if selected_program_id == p.id %}selected{% endif %}>{{ p.code }} · {{ p.name }}</option>{% endfor %}
-      </select>
+      <div class="form-group" style="margin-bottom:0;">
+        <label>Programme</label>
+        <select name="program_id" onchange="this.form.submit()">
+          <option value="">All Programmes</option>
+          {% for p in programs %}<option value="{{ p.id }}" {% if selected_program_id == p.id %}selected{% endif %}>{{ p.code }} · {{ p.name }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label>Account status</label>
+        <select name="status" onchange="this.form.submit()">
+          <option value="active" {% if status_filter == "active" %}selected{% endif %}>Active only</option>
+          <option value="inactive" {% if status_filter == "inactive" %}selected{% endif %}>Deactivated only</option>
+          <option value="all" {% if status_filter == "all" %}selected{% endif %}>All students</option>
+        </select>
+      </div>
     </form>
+    <form id="bulk-student-form" method="post" action="{% url 'academics:admin_bulk_toggle_students_active' %}" style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center; margin-bottom:0.75rem;">
+      {% csrf_token %}
+      <input type="hidden" name="program_id" value="{{ selected_program_id|default:'' }}" />
+      <input type="hidden" name="status" value="{{ status_filter }}" />
+      <button type="submit" name="bulk_action" value="activate" class="btn btn-primary btn-sm">Activate Selected</button>
+      <button type="submit" name="bulk_action" value="deactivate" class="btn btn-danger btn-sm" onclick="return confirm('Deactivate selected students? Their data will be hidden system-wide and login blocked.');">Deactivate Selected</button>
+    </form>
+
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Enrollment</th><th>Name</th><th>Email</th><th>Programme</th><th>Semester</th><th>Active</th></tr></thead>
+        <thead>
+          <tr>
+            <th style="width:32px;"><input type="checkbox" style="width:auto;" onclick="document.querySelectorAll('.stu-bulk-chk').forEach(c => c.checked = this.checked);" /></th>
+            <th>Enrollment</th><th>Name</th><th>Email</th><th>Programme</th><th>Semester</th><th>Status</th><th>Action</th>
+          </tr>
+        </thead>
         <tbody>
           {% for s in students %}
-            <tr><td>{{ s.enrollment_no }}</td><td>{{ s.user.full_name }}</td><td>{{ s.user.email }}</td><td>{{ s.program_ref.code|default:s.program }}</td><td>{{ s.semester }}</td><td>{{ s.user.is_active|yesno:"Yes,No" }}</td></tr>
+            <tr>
+              <td><input type="checkbox" class="stu-bulk-chk" form="bulk-student-form" name="user_ids" value="{{ s.user.id }}" style="width:auto;" /></td>
+              <td>{{ s.enrollment_no }}</td>
+              <td>{{ s.user.full_name }}</td>
+              <td>{{ s.user.email }}</td>
+              <td>{{ s.program_ref.code|default:s.program }}</td>
+              <td>{{ s.semester }}</td>
+              <td>
+                {% if s.user.is_active %}
+                  <span class="badge badge-graded">Active</span>
+                {% else %}
+                  <span class="badge badge-late">Deactivated</span>
+                {% endif %}
+              </td>
+              <td>
+                <form method="post" action="{% url 'academics:admin_toggle_user_active' s.user.id %}" style="display:inline;">
+                  {% csrf_token %}
+                  <input type="hidden" name="program_id" value="{{ selected_program_id|default:'' }}" />
+                  <input type="hidden" name="status" value="{{ status_filter }}" />
+                  {% if s.user.is_active %}
+                    <input type="hidden" name="is_active" value="0" />
+                    <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Deactivate student {{ s.enrollment_no }}? Their data will be hidden system-wide and login blocked.');">Deactivate</button>
+                  {% else %}
+                    <input type="hidden" name="is_active" value="1" />
+                    <button type="submit" class="btn btn-primary btn-sm">Activate</button>
+                  {% endif %}
+                </form>
+              </td>
+            </tr>
           {% empty %}
-            <tr><td colspan="6">No students found.</td></tr>
+            <tr><td colspan="8">No students found for this filter.</td></tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
   </div>
+
+  {% if promo_program %}
+  <div class="card">
+    <h3>🎓 Semester Promotion &amp; Batch Rollover</h3>
+    <p class="caption">Promote active students from one semester to the next. Final-semester students are marked as graduated (deactivated) on rollover.</p>
+    <form method="get" class="form-grid" style="max-width:560px; margin-bottom:1rem;">
+      <input type="hidden" name="tab" value="users" />
+      <div class="form-group" style="margin-bottom:0;">
+        <label>Programme</label>
+        <select name="promo_program_id" onchange="this.form.submit()">
+          {% for p in programs %}
+            <option value="{{ p.id }}" {% if promo_program.id == p.id %}selected{% endif %}>{{ p.code }} · {{ p.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label>Current Semester</label>
+        <select name="promo_semester" onchange="this.form.submit()">
+          {% for sem in promo_semesters %}
+            <option value="{{ sem }}" {% if promo_semester == sem %}selected{% endif %}>Semester {{ sem }}{% if sem == promo_program.total_semesters %} (Final){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </form>
+
+    {% if promo_students %}
+      {% if promo_is_final %}
+        <div class="alert alert-warning">
+          Final semester ({{ promo_program.code }} Sem {{ promo_semester }} / {{ promo_program.total_semesters }}): promoting will <strong>deactivate {{ promo_students|length }} graduating student(s)</strong> (reversible via Activate).
+        </div>
+      {% else %}
+        <div class="alert alert-info">
+          Will promote selected active student(s) from <strong>{{ promo_program.code }} Sem {{ promo_semester }}</strong> → <strong>Sem {{ promo_semester|add:1 }}</strong>.
+        </div>
+      {% endif %}
+
+      <form method="post" action="{% url 'academics:admin_promote_students' %}">
+        {% csrf_token %}
+        <input type="hidden" name="promo_program_id" value="{{ promo_program.id }}" />
+        <input type="hidden" name="promo_semester" value="{{ promo_semester }}" />
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:32px;"><input type="checkbox" checked style="width:auto;" onclick="document.querySelectorAll('.promo-chk').forEach(c => c.checked = this.checked);" /></th>
+                <th>Enrollment</th><th>Name</th><th>Current Semester</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for ps in promo_students %}
+                <tr>
+                  <td><input type="checkbox" class="promo-chk" name="student_ids" value="{{ ps.id }}" checked style="width:auto;" /></td>
+                  <td>{{ ps.enrollment_no }}</td>
+                  <td>{{ ps.user.full_name }}</td>
+                  <td>Sem {{ ps.semester }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if promo_is_final %}
+          <button type="submit" class="btn btn-danger" onclick="return confirm('Deactivate selected final-semester students as graduated?');">Graduate &amp; Deactivate Selected</button>
+        {% else %}
+          <button type="submit" class="btn btn-primary">Promote Selected Students</button>
+        {% endif %}
+      </form>
+    {% else %}
+      <div class="alert alert-info">No active students in {{ promo_program.code }} Semester {{ promo_semester }}.</div>
+    {% endif %}
+  </div>
+  {% endif %}
 
   <div class="card">
     <h3>Create user account</h3>
@@ -280,7 +404,18 @@
           {% for u in all_users %}
             <tr>
               <td>{{ u.username }}</td><td>{{ u.full_name }}</td><td>{{ u.email }}</td><td>{{ u.role.name|default:"—" }}</td><td>{{ u.is_active|yesno:"Yes,No" }}</td>
-              <td>
+              <td style="white-space:nowrap;">
+                <form method="post" action="{% url 'academics:admin_toggle_user_active' u.id %}" style="display:inline;">
+                  {% csrf_token %}
+                  <input type="hidden" name="status" value="{{ status_filter|default:'active' }}" />
+                  {% if u.is_active %}
+                    <input type="hidden" name="is_active" value="0" />
+                    <button type="submit" class="btn btn-secondary btn-sm">Deactivate</button>
+                  {% else %}
+                    <input type="hidden" name="is_active" value="1" />
+                    <button type="submit" class="btn btn-primary btn-sm">Activate</button>
+                  {% endif %}
+                </form>
                 <form method="post" action="{% url 'academics:admin_user_action' %}" style="display:inline;" onsubmit="return confirm('Delete user {{ u.username }}?');">
                   {% csrf_token %}<input type="hidden" name="action" value="delete" /><input type="hidden" name="user_id" value="{{ u.id }}" />
                   <button type="submit" class="btn btn-danger btn-sm">Delete</button>
@@ -372,5 +507,175 @@
       </form>
     </div>
   {% endif %}
+
+{% elif tab == "security" %}
+  <div class="card">
+    <h3>Locked accounts ({{ locked_users|length }})</h3>
+    <p class="caption">Accounts automatically locked after repeated failed sign-in attempts can be unlocked below.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Username</th><th>Full name</th><th>Email</th><th>Role</th><th>Failed attempts</th><th>Status</th><th>Action</th></tr>
+        </thead>
+        <tbody>
+          {% for lu in locked_users %}
+            <tr>
+              <td>{{ lu.username }}</td>
+              <td>{{ lu.full_name }}</td>
+              <td>{{ lu.email|default:"-" }}</td>
+              <td>{{ lu.role.name|default:"-" }}</td>
+              <td>{{ lu.failed_attempts }}</td>
+              <td><span class="badge">Locked</span></td>
+              <td>
+                <form method="post" action="{% url 'academics:admin_unlock_user_account' lu.id %}" style="display:inline;">
+                  {% csrf_token %}
+                  <button type="submit" class="btn btn-primary">Unlock account</button>
+                </form>
+              </td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="7">No locked user accounts.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Audit trail ({{ audit_page_obj.paginator.count }})</h3>
+    <form method="get" action="{% url 'academics:admin_workspace' %}">
+      <input type="hidden" name="tab" value="security" />
+      <input type="hidden" name="login_user" value="{{ login_filters.login_user }}" />
+      <input type="hidden" name="login_status" value="{{ login_filters.login_status }}" />
+      <div class="form-grid">
+        <div class="form-group">
+          <label>Actor</label>
+          <select name="audit_actor">
+            <option value="">All actors</option>
+            {% for actor in audit_actors %}
+              <option value="{{ actor.id }}" {% if audit_filters.audit_actor == actor.id|stringformat:"s" %}selected{% endif %}>{{ actor.username }} ({{ actor.full_name }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Action</label>
+          <select name="audit_action">
+            <option value="">All actions</option>
+            {% for act in audit_actions %}
+              <option value="{{ act }}" {% if audit_filters.audit_action == act %}selected{% endif %}>{{ act }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Search</label>
+          <input type="text" name="audit_q" value="{{ audit_filters.audit_q }}" placeholder="Entity, details, or username" />
+        </div>
+      </div>
+      <div style="display:flex; gap:.5rem; flex-wrap:wrap; margin-bottom:1rem;">
+        <button type="submit" class="btn btn-primary">Filter audit logs</button>
+        <a href="{% url 'academics:admin_export_audit_logs_csv' %}{% if audit_filter_qs %}?{{ audit_filter_qs }}{% endif %}" class="btn btn-secondary">Export audit CSV</a>
+        <a href="?tab=security" class="btn btn-secondary">Reset filters</a>
+      </div>
+    </form>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Entity</th><th>Entity ID</th><th>Details</th></tr>
+        </thead>
+        <tbody>
+          {% for log in audit_page_obj %}
+            <tr>
+              <td>{{ log.created_at|date:"Y-m-d H:i:s" }}</td>
+              <td>{% if log.actor %}{{ log.actor.username }} ({{ log.actor.full_name }}){% else %}System{% endif %}</td>
+              <td>{{ log.action }}</td>
+              <td>{{ log.entity }}</td>
+              <td>{{ log.entity_id|default:"-" }}</td>
+              <td>{{ log.details|default:"-" }}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="6">No audit records match the current filters.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if audit_page_obj.paginator.num_pages > 1 %}
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:.75rem;">
+        <span class="caption">Page {{ audit_page_obj.number }} of {{ audit_page_obj.paginator.num_pages }}</span>
+        <div style="display:flex; gap:.5rem;">
+          {% if audit_page_obj.has_previous %}
+            <a class="btn btn-secondary" href="?tab=security{% if security_filter_qs %}&{{ security_filter_qs }}{% endif %}&audit_page={{ audit_page_obj.previous_page_number }}&login_page={{ login_page_obj.number }}">Previous</a>
+          {% endif %}
+          {% if audit_page_obj.has_next %}
+            <a class="btn btn-secondary" href="?tab=security{% if security_filter_qs %}&{{ security_filter_qs }}{% endif %}&audit_page={{ audit_page_obj.next_page_number }}&login_page={{ login_page_obj.number }}">Next</a>
+          {% endif %}
+        </div>
+      </div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h3>Login history ({{ login_page_obj.paginator.count }})</h3>
+    <form method="get" action="{% url 'academics:admin_workspace' %}">
+      <input type="hidden" name="tab" value="security" />
+      <input type="hidden" name="audit_actor" value="{{ audit_filters.audit_actor }}" />
+      <input type="hidden" name="audit_action" value="{{ audit_filters.audit_action }}" />
+      <input type="hidden" name="audit_q" value="{{ audit_filters.audit_q }}" />
+      <div class="form-grid">
+        <div class="form-group">
+          <label>Username / IP / Client</label>
+          <input type="text" name="login_user" value="{{ login_filters.login_user }}" placeholder="Username, IP, browser, or OS" />
+        </div>
+        <div class="form-group">
+          <label>Status</label>
+          <select name="login_status">
+            <option value="">All statuses</option>
+            {% for st_opt in login_statuses %}
+              <option value="{{ st_opt }}" {% if login_filters.login_status == st_opt %}selected{% endif %}>{{ st_opt }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+      <div style="display:flex; gap:.5rem; flex-wrap:wrap; margin-bottom:1rem;">
+        <button type="submit" class="btn btn-primary">Filter login history</button>
+        <a href="{% url 'academics:admin_export_login_logs_csv' %}{% if login_filter_qs %}?{{ login_filter_qs }}{% endif %}" class="btn btn-secondary">Export login CSV</a>
+      </div>
+    </form>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Login time</th><th>Logout time</th><th>Username</th><th>Role</th><th>Status</th><th>IP address</th><th>Browser</th><th>OS</th></tr>
+        </thead>
+        <tbody>
+          {% for log in login_page_obj %}
+            <tr>
+              <td>{{ log.login_time|date:"Y-m-d H:i:s" }}</td>
+              <td>{% if log.logout_time %}{{ log.logout_time|date:"Y-m-d H:i:s" }}{% else %}-{% endif %}</td>
+              <td>{{ log.username }}</td>
+              <td>{{ log.role|default:"-" }}</td>
+              <td>{{ log.status }}</td>
+              <td>{{ log.ip_address|default:"-" }}</td>
+              <td>{{ log.browser|default:"-" }}</td>
+              <td>{{ log.os|default:"-" }}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="8">No login history records match the current filters.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if login_page_obj.paginator.num_pages > 1 %}
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:.75rem;">
+        <span class="caption">Page {{ login_page_obj.number }} of {{ login_page_obj.paginator.num_pages }}</span>
+        <div style="display:flex; gap:.5rem;">
+          {% if login_page_obj.has_previous %}
+            <a class="btn btn-secondary" href="?tab=security{% if security_filter_qs %}&{{ security_filter_qs }}{% endif %}&audit_page={{ audit_page_obj.number }}&login_page={{ login_page_obj.previous_page_number }}">Previous</a>
+          {% endif %}
+          {% if login_page_obj.has_next %}
+            <a class="btn btn-secondary" href="?tab=security{% if security_filter_qs %}&{{ security_filter_qs }}{% endif %}&audit_page={{ audit_page_obj.number }}&login_page={{ login_page_obj.next_page_number }}">Next</a>
+          {% endif %}
+        </div>
+      </div>
+    {% endif %}
+  </div>
 {% endif %}
 {% endblock %}

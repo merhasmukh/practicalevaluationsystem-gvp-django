@@ -118,3 +118,110 @@ def test_login_page_and_view_switcher(client):
     resp_switch = client.post(reverse("accounts:switch_view"), {"active_view": "Faculty"})
     assert resp_switch.status_code == 302
     assert client.session["active_view"] == "Faculty"
+
+
+@pytest.mark.django_db
+def test_deactivated_student_blocked_everywhere_and_active_session_invalidated(client):
+    dept = Department.objects.create(code="CS", name="Computer Science")
+    prog = Program.objects.create(code="MCA", name="MCA", total_semesters=4, department=dept)
+    user, err = register_student("250160450777.gvp@gujaratvidyapith.org", "secret12", "secret12", "Left Stu", prog.id, 1)
+    assert err is None
+
+    # Create password reset token before deactivation
+    _, reset_token = create_password_reset(user)
+
+    # Log in while active
+    assert client.post(reverse("accounts:login"), {"username": user.username, "password": "secret12"}).status_code == 302
+    assert client.get(reverse("dashboard:home")).status_code == 200
+
+    # Deactivate account
+    user.is_active = False
+    user.save(update_fields=["is_active"])
+
+    # Active session is immediately terminated on next request
+    resp = client.get(reverse("dashboard:home"))
+    assert resp.status_code == 302 and reverse("accounts:login") in resp.url
+
+    # Local login, password reset, self-registration, and Google onboarding all blocked
+    assert authenticate_user_credentials(user.username, "secret12") is None
+    assert verify_password_reset(reset_token) is None
+    assert consume_password_reset(reset_token, "newpass12")[0] is False
+
+    reg_u, reg_err = register_student("250160450777.gvp@gujaratvidyapith.org", "secret12", "secret12", "Left Stu", prog.id, 1)
+    assert reg_u is None and "deactivated" in reg_err.lower()
+
+    g_u, g_err = register_google_student({"email": "250160450777.gvp@gujaratvidyapith.org", "name": "Left Stu"}, prog.id, 1)
+    assert g_u is None and "deactivated" in g_err.lower()
+
+
+@pytest.mark.django_db
+def test_profile_change_password_and_faculty_signature(client, tmp_path, settings):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from apps.core.models import AuditLog
+
+    settings.MEDIA_ROOT = str(tmp_path)
+    dept = Department.objects.create(code="CS", name="Computer Science")
+    prog = Program.objects.create(code="MCA", name="MCA", total_semesters=4, department=dept)
+    stu, _ = register_student("250160450888.gvp@gujaratvidyapith.org", "oldpass12", "oldpass12", "Profile Stu", prog.id, 1)
+
+    client.force_login(stu)
+    assert client.get(reverse("accounts:profile")).status_code == 200
+
+    # Wrong current password rejected
+    client.post(reverse("accounts:profile"), {
+        "action": "change_password",
+        "current_password": "wrong",
+        "new_password": "newpass123",
+        "confirm_password": "newpass123",
+    })
+    stu.refresh_from_db()
+    assert authenticate_user_credentials(stu.username, "oldpass12") is not None
+
+    # Valid change updates hash, writes audit, keeps session alive
+    resp_ok = client.post(reverse("accounts:profile"), {
+        "action": "change_password",
+        "current_password": "oldpass12",
+        "new_password": "newpass123",
+        "confirm_password": "newpass123",
+    })
+    assert resp_ok.status_code == 302
+    assert authenticate_user_credentials(stu.username, "newpass123") is not None
+    assert authenticate_user_credentials(stu.username, "oldpass12") is None
+    assert AuditLog.objects.filter(actor=stu, action="CHANGE_PASSWORD", entity="User", entity_id=stu.id).exists()
+    assert client.get(reverse("accounts:profile")).status_code == 200
+
+    # Students cannot upload a faculty digital signature
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+    client.post(reverse("accounts:profile"), {
+        "action": "upload_signature",
+        "signature_image": SimpleUploadedFile("sig.png", png_bytes, content_type="image/png"),
+    })
+    stu.refresh_from_db()
+    assert not stu.signature_image
+
+    # Faculty & External Examiner can upload and remove their profile digital signature
+    from apps.accounts.services import ensure_role
+
+    ext_role = ensure_role("External Examiner")
+    ext_user = User.objects.create(
+        username="ext_sig",
+        full_name="External Examiner",
+        email="extsig@example.com",
+        password=hash_password("extpass12"),
+        role=ext_role,
+    )
+    client.force_login(ext_user)
+    resp_sig = client.post(reverse("accounts:profile"), {
+        "action": "upload_signature",
+        "signature_image": SimpleUploadedFile("examiner_sig.png", png_bytes, content_type="image/png"),
+    })
+    assert resp_sig.status_code == 302
+    ext_user.refresh_from_db()
+    assert bool(ext_user.signature_image)
+    assert AuditLog.objects.filter(actor=ext_user, action="UPDATE_SIGNATURE").exists()
+
+    client.post(reverse("accounts:profile"), {"action": "remove_signature"})
+    ext_user.refresh_from_db()
+    assert not ext_user.signature_image
+    assert AuditLog.objects.filter(actor=ext_user, action="REMOVE_SIGNATURE").exists()
+

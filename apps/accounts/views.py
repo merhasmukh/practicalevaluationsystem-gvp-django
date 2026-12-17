@@ -4,7 +4,7 @@ import secrets
 
 from django.conf import settings
 from django.contrib import messages
-from django.contrib.auth import login as auth_login, logout as auth_logout
+from django.contrib.auth import login as auth_login, logout as auth_logout, update_session_auth_hash
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -15,6 +15,7 @@ from apps.accounts.models import User
 from apps.accounts.services import (
     authenticate_google_user,
     authenticate_user_credentials,
+    change_user_password,
     consume_password_reset,
     create_password_reset,
     exchange_code_for_user_info,
@@ -26,6 +27,7 @@ from apps.accounts.services import (
     register_google_student,
     register_student,
     send_password_reset_email,
+    update_user_signature,
     verify_password_reset,
 )
 
@@ -294,3 +296,58 @@ def password_reset_confirm_view(request, token: str):
                 return redirect("accounts:login")
             messages.error(request, msg)
     return render(request, "accounts/password_reset_confirm.html", {"token": token})
+
+
+SIGNATURE_ROLES = {"Faculty", "External Examiner", "Coordinator", "Administrator"}
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+def profile_view(request):
+    from apps.academics.services import subjects_for_faculty
+
+    user = request.user
+    role_name = user.role.name if getattr(user, "role", None) else ""
+    can_manage_signature = role_name in SIGNATURE_ROLES
+    student_profile = getattr(user, "student", None)
+    assigned_subjects = subjects_for_faculty(user) if can_manage_signature else []
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "change_password":
+            ok, msg = change_user_password(
+                user=user,
+                current_password=request.POST.get("current_password", ""),
+                new_password=request.POST.get("new_password", ""),
+                confirm_password=request.POST.get("confirm_password", ""),
+            )
+            if ok:
+                update_session_auth_hash(request, user)
+                messages.success(request, msg)
+                return redirect("accounts:profile")
+            messages.error(request, msg)
+        elif action in {"upload_signature", "remove_signature"}:
+            if not can_manage_signature:
+                messages.error(request, "Only faculty, examiners, and administrators can manage a digital signature.")
+                return redirect("accounts:profile")
+            ok, msg = update_user_signature(
+                user=user,
+                sig_file=request.FILES.get("signature_image"),
+                remove=(action == "remove_signature"),
+            )
+            if ok:
+                messages.success(request, msg)
+                return redirect("accounts:profile")
+            messages.error(request, msg)
+
+    return render(
+        request,
+        "accounts/profile.html",
+        {
+            "profile_user": user,
+            "role_name": role_name,
+            "student_profile": student_profile,
+            "assigned_subjects": assigned_subjects,
+            "can_manage_signature": can_manage_signature,
+        },
+    )

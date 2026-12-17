@@ -9,7 +9,7 @@ from django.db.models import Q
 from django.shortcuts import render
 
 from apps.academics.models import Assignment, Department, Practical, Subject
-from apps.academics.services import faculty_subject_ids
+from apps.academics.services import external_examiner_subject_ids, faculty_subject_ids
 from apps.accounts.models import User
 from apps.core.rbac import get_active_view
 
@@ -82,11 +82,14 @@ def dashboard_home(request):
         "student__user",
         "submission",
         "submission__evaluation",
-    ).order_by("deadline", "id")
+    ).filter(student__user__is_active=True).order_by("deadline", "id")
 
     subject_stats = []
-    if active_view == "Faculty":
-        subj_ids = faculty_subject_ids(user)
+    if active_view in {"Faculty", "External Examiner"}:
+        if active_view == "External Examiner":
+            subj_ids, _ = external_examiner_subject_ids(user)
+        else:
+            subj_ids = faculty_subject_ids(user)
         base_qs = base_qs.filter(practical__subject_id__in=subj_ids)
 
         stats_map: dict[str, dict] = {}

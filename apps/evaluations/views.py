@@ -3,14 +3,15 @@ from __future__ import annotations
 from collections import defaultdict
 
 from django.contrib import messages
+from django.http import HttpResponseForbidden
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from apps.academics.models import Assignment
-from apps.academics.services import faculty_subject_ids
+from apps.academics.services import external_examiner_subject_ids, faculty_subject_ids
 from apps.core.models import utc_now
-from apps.core.rbac import permission_required
+from apps.core.rbac import is_external_examiner, permission_required
 from apps.evaluations.ai_service import analyze_code_with_sarvam, fetch_github_repository_code
 from apps.evaluations.models import SubjectHeaderConfig, Submission
 from apps.evaluations.services import (
@@ -128,9 +129,13 @@ def student_submit_practical(request, assignment_id: int):
             assignment_id=assignment_id,
             github_url=request.POST.get("github_url", ""),
             actor=request.user,
+            verify_reachable=True,
             branch=request.POST.get("branch", "main"),
             documentation=request.POST.get("documentation", ""),
         )
+        reach_warn = getattr(sub, "_reachability_warning", None)
+        if reach_warn:
+            messages.warning(request, reach_warn)
         if sub.is_late:
             messages.warning(request, "Late submission recorded ⚠️ Your submission was accepted but marked as late.")
         else:
@@ -154,6 +159,8 @@ def student_delete_submission(request, assignment_id: int):
 @permission_required("faculty.access")
 @require_POST
 def faculty_publish_evaluation(request, submission_id: int):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     sub = get_object_or_404(Submission.objects.select_related("assignment__practical"), id=submission_id)
     if sub.assignment.practical.subject_id not in faculty_subject_ids(request.user):
         messages.error(request, "You do not have access to this submission.")
@@ -184,7 +191,12 @@ def faculty_ai_analyze(request, submission_id: int):
         Submission.objects.select_related("assignment__practical"),
         id=submission_id,
     )
-    if sub.assignment.practical.subject_id not in faculty_subject_ids(request.user):
+    allowed_ids = (
+        external_examiner_subject_ids(request.user)[0]
+        if is_external_examiner(request.user)
+        else faculty_subject_ids(request.user)
+    )
+    if sub.assignment.practical.subject_id not in allowed_ids:
         return render(request, "faculty/partials/ai_result.html", {"error": "Access denied."})
 
     # Extract strings before external HTTP calls so no long-lived query work remains open
@@ -216,6 +228,8 @@ def faculty_ai_analyze(request, submission_id: int):
 @permission_required("faculty.access")
 @require_POST
 def faculty_update_pdf_header(request, subject_id: int):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     if subject_id not in faculty_subject_ids(request.user):
         messages.error(request, "You do not have access to this subject.")
         return redirect(f"{reverse('academics:faculty_workspace')}?tab=pdf")
@@ -236,6 +250,8 @@ def faculty_update_pdf_header(request, subject_id: int):
 @permission_required("faculty.access")
 @require_POST
 def faculty_upload_signature(request, subject_id: int):
+    if is_external_examiner(request.user):
+        return HttpResponseForbidden("External Examiners have read-only viva access.")
     if subject_id not in faculty_subject_ids(request.user):
         messages.error(request, "You do not have access to this subject.")
         return redirect(f"{reverse('academics:faculty_workspace')}?tab=pdf")
